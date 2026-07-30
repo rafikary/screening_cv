@@ -1,0 +1,55 @@
+[
+  {
+    "id": "1a6634c9",
+    "title": "Full Stack Developer for HRIS System",
+    "department": "Technology",
+    "description": "Job Description\n\nMengembangkan, memelihara, dan mengoptimalkan aplikasi HRIS berbasis web.\n\nMembangun REST API menggunakan Laravel dan/atau Express.js.\n\nMengembangkan antarmuka aplikasi menggunakan Vue.js yang responsif dan user- friendly.\n\nMendesain, mengelola, dan mengoptimalkan database PostgreSQL.\n\nBerkolaborasi dengan tim UI/UX, QA dan Business Analyst untuk menghasilkan aplikasi yang sesuai kebutuhan bisnis.\n\nMelakukan debugging, troubleshooting, dan performance tuning aplikasi.\n\nMengintegrasikan aplikasi dengan sistem ERP maupun aplikasi pihak ketiga melalui API.\n\nMembuat dokumentasi teknis dan memastikan kualitas source code melalui standar coding yang baik.\n\nKualifikasi\n\n69\n\nMinimal 1 tahun pengalaman sebagai Full Stack Developer.\n\nWajib memiliki pengalaman mengembangkan atau menangani Aplikasi HRIS minimal 1 tahun.\n\nMenguasai Laravel (PHP Framework), Express.js (Node.js), Vue.js, PostgreSQL beserta query optimization.\n\nMemahami konsep RESTful API dan API Integration.\n\nMemahami Git Version Control.\n\nMemahami HTML5, CSS3, JavaScript, dan responsive web design.\n\nTerbiasa bekerja dalam lingkungan Agile/Scrum menjadi nilai tambah.\n\nMampu bekerja secara individu maupun dalam tim.\n\nMemiliki kemampuan analisis, problem solving, dan komunikasi yang baik.\n",
+    "requirements": {
+      "skills": [
+        "Laravel (PHP Framework)",
+        "Express.js (Node.js)",
+        "Vue.js",
+        "PostgreSQL",
+        "RESTful API and API Integration",
+        "Git Version Control",
+        "HTML5, CSS3, JavaScript, Responsive Web Design",
+        "Agile/Scrum Methodology",
+        "Problem Solving",
+        "Communication Skills",
+        "Full Stack Development",
+        "Database Management (PostgreSQL)",
+        "Application Integration (ERP and Third-Party Applications)"
+      ],
+      "experienceYears": 1,
+      "education": "No specific education background requirement mentioned, but strong technical skills are expected."
+    },
+    "createdAt": "2026-07-30T10:00:41.156428"
+  },
+  {
+    "id": "94cede0d",
+    "title": "AI Solutions Designer",
+    "department": "Technology",
+    "description": "Mendesain dan mengembangkan solusi AI berbasis Machine Learning maupun Generative AI.\nMengintegrasikan AI ke dalam aplikasi web, mobile, maupun ERP.\nMembangun REST API menggunakan FastAPI atau Flask untuk layanan AI.\nMengembangkan chatbot berbasis LLM dan Retrieval-Augmented Generation (RAG).\nMelakukan preprocessing data, feature engineering, dan evaluasi model.\nMengimplementasikan AI Workflow menggunakan framework seperti LangChain, LangGraph, Dify, atau framework sejenis.\nMengoptimalkan performa model AI untuk deployment production.\nBerkolaborasi dengan Backend, Frontend, dan Business Analyst dalam implementasi solusi AI.\nMenulis dokumentasi teknis dan memastikan kualitas kode melalui Git.",
+    "requirements": {
+      "skills": [
+        "Machine Learning",
+        "Generative AI",
+        "Web Application Development",
+        "Mobile Application Development",
+        "Enterprise Resource Planning (ERP)",
+        "FastAPI",
+        "Flask",
+        "Natural Language Processing (NLP)",
+        "Feature Engineering",
+        "Model Evaluation",
+        "LangChain",
+        "LangGraph",
+        "Dify",
+        "Git"
+      ],
+      "experienceYears": 3,
+      "education": "Bachelor's Degree in Computer Science or related field"
+    },
+    "createdAt": "2026-07-30T10:03:21.840722"
+  }
+]
