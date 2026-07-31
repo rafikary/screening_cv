@@ -200,7 +200,7 @@ const getStatusText = (status) => {
   switch (status) {
     case 'pending': return 'In Queue';
     case 'uploading': return 'Uploading file...';
-    case 'screening': return 'Gemini AI Screening...';
+    case 'screening': return 'GPT Screening...';
     case 'success': return 'Completed';
     case 'error': return 'Failed';
     default: return '';

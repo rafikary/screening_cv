@@ -1,0 +1,20 @@
+x-worker: &worker
+  build:
+    context: ./backend
+    dockerfile: Dockerfile.workers
+  env_file:
+    - ./backend/.env
+  volumes:
+    - ./backend/app:/app/app:ro
+  init: true
+  restart: unless-stopped
+  stop_grace_period: 45s
+
+services:
+  parsing-worker:
+    <<: *worker
+    command: ["uv", "run", "--no-sync", "python", "-m", "app.modules.parsing.worker"]
+
+  screening-worker:
+    <<: *worker
+    command: ["uv", "run", "--no-sync", "python", "-m", "app.modules.screening.worker"]

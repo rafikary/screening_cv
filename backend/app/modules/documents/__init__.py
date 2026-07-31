@@ -1,0 +1,1 @@
+"""Candidate document ingestion module."""

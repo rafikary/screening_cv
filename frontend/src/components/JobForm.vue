@@ -44,7 +44,7 @@
           <textarea
             className="form-control"
             style="min-height: 200px;"
-            placeholder="Paste the raw job description here. Gemini AI will analyze it to extract the job title, department, skills, target experience, and education requirements automatically..."
+            placeholder="Paste the raw job description here. GPT will analyze it to extract the job title, department, skills, target experience, and education requirements automatically..."
             v-model="description"
             :disabled="loading"
           ></textarea>

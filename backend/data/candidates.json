@@ -1,1 +1,99 @@
-[]
+[
+  {
+    "id": "f400b4f3",
+    "jobId": "94cede0d",
+    "fileName": "CV_ATS_Vaio Prasa Zaffana_1_Page.pdf",
+    "name": "EDUCATION",
+    "email": "vaiopashait@gmail.com",
+    "phone": "+62  897-9755-23",
+    "overallScore": 16,
+    "scores": {
+      "technical": 14,
+      "experience": 0,
+      "education": 45
+    },
+    "fitStatus": "Unsuitable",
+    "experienceYears": 0,
+    "skillsMatched": [
+      "FastAPI",
+      "Git"
+    ],
+    "skillsMissing": [
+      "Machine Learning",
+      "Generative AI",
+      "Web Application Development",
+      "Mobile Application Development",
+      "Enterprise Resource Planning (ERP)",
+      "Flask",
+      "Natural Language Processing (NLP)",
+      "Feature Engineering",
+      "Model Evaluation",
+      "LangChain",
+      "LangGraph",
+      "Dify"
+    ],
+    "strengths": [
+      "Matched required skills: FastAPI, Git."
+    ],
+    "redFlags": [
+      "Missing required skills: Machine Learning, Generative AI, Web Application Development, Mobile Application Development, Enterprise Resource Planning (ERP).",
+      "Detected experience is below the target of 3 years."
+    ],
+    "justification": "Candidate scored 16% against AI Solutions Designer based on skill match, detected experience, and education signals.",
+    "timeline": [],
+    "education": [],
+    "interviewQuestions": [
+      "Can you describe your strongest experience related to AI Solutions Designer?",
+      "Which projects best demonstrate the matched skills in your resume?",
+      "How would you close the gaps identified for this position?"
+    ],
+    "createdAt": "2026-07-30T13:39:10.092940"
+  },
+  {
+    "id": "e5229391",
+    "jobId": "94cede0d",
+    "fileName": "CV Reyjuno Al Cannavaro.pdf",
+    "name": "H a l l o !  I ' m",
+    "email": "Unknown",
+    "phone": "2020-2023",
+    "overallScore": 9,
+    "scores": {
+      "technical": 0,
+      "experience": 0,
+      "education": 45
+    },
+    "fitStatus": "Unsuitable",
+    "experienceYears": 0,
+    "skillsMatched": [],
+    "skillsMissing": [
+      "Machine Learning",
+      "Generative AI",
+      "Web Application Development",
+      "Mobile Application Development",
+      "Enterprise Resource Planning (ERP)",
+      "FastAPI",
+      "Flask",
+      "Natural Language Processing (NLP)",
+      "Feature Engineering",
+      "Model Evaluation",
+      "LangChain",
+      "LangGraph",
+      "Dify",
+      "Git"
+    ],
+    "strengths": [],
+    "redFlags": [
+      "Missing required skills: Machine Learning, Generative AI, Web Application Development, Mobile Application Development, Enterprise Resource Planning (ERP).",
+      "Detected experience is below the target of 3 years."
+    ],
+    "justification": "Candidate scored 9% against AI Solutions Designer based on skill match, detected experience, and education signals.",
+    "timeline": [],
+    "education": [],
+    "interviewQuestions": [
+      "Can you describe your strongest experience related to AI Solutions Designer?",
+      "Which projects best demonstrate the matched skills in your resume?",
+      "How would you close the gaps identified for this position?"
+    ],
+    "createdAt": "2026-07-30T13:41:05.581244"
+  }
+]

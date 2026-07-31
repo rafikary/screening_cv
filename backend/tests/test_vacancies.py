@@ -1,0 +1,116 @@
+from datetime import UTC, datetime
+from decimal import Decimal
+
+import pytest
+from pydantic import ValidationError
+from sqlalchemy import update
+from sqlalchemy.dialects.postgresql import asyncpg
+
+from app.core.settings import Settings
+from app.models.vacancy import VacancyRequirementVersion
+from app.modules.vacancies.extraction import (
+    VacancyExtractionResult,
+    VacancyRequirementExtractor,
+)
+from app.modules.vacancies.schemas import RequirementCollection, RequirementInput
+from app.modules.vacancies.service import list_vacancies
+
+
+def _requirement(name: str, weight: str) -> RequirementInput:
+    return RequirementInput(type="skill", name=name, weight=Decimal(weight))
+
+
+def test_requirement_collection_rejects_total_above_100() -> None:
+    with pytest.raises(ValidationError, match="must not exceed 100"):
+        RequirementCollection(
+            requirements=[_requirement("Python", "60"), _requirement("FastAPI", "60")]
+        )
+
+
+def test_published_requirements_must_total_exactly_100() -> None:
+    requirements = RequirementCollection(
+        requirements=[_requirement("Python", "50"), _requirement("FastAPI", "40")]
+    )
+    with pytest.raises(ValueError, match="exactly 100"):
+        requirements.validate_publish_weights()
+
+
+def test_requirement_weights_match_database_precision() -> None:
+    requirements = RequirementCollection(
+        requirements=[
+            _requirement("Python", "33.33"),
+            _requirement("FastAPI", "33.33"),
+            _requirement("PostgreSQL", "33.34"),
+        ]
+    )
+    requirements.validate_publish_weights()
+
+    with pytest.raises(ValidationError):
+        RequirementInput(type="skill", name="Python", weight=Decimal("33.333"))
+
+
+def test_publish_timestamp_is_bound_as_postgresql_timezone_aware() -> None:
+    statement = (
+        update(VacancyRequirementVersion)
+        .where(VacancyRequirementVersion.id == 1)
+        .values(approved_at=datetime.now(UTC))
+    )
+
+    sql = str(statement.compile(dialect=asyncpg.dialect()))
+
+    assert "approved_at=$1::TIMESTAMP WITH TIME ZONE" in sql
+    assert VacancyRequirementVersion.__table__.c.approved_at.type.timezone is True
+
+
+@pytest.mark.asyncio
+async def test_list_vacancies_excludes_archived_vacancies() -> None:
+    class EmptyScalars:
+        def __iter__(self):
+            return iter(())
+
+    class SessionStub:
+        statement = None
+
+        async def scalars(self, statement):
+            self.statement = statement
+            return EmptyScalars()
+
+    session = SessionStub()
+    result = await list_vacancies(session, organization_id=7, limit=50, offset=0)
+    sql = str(session.statement.compile(dialect=asyncpg.dialect()))
+
+    assert result.items == []
+    assert "vacancies.status != $2::VARCHAR" in sql
+
+
+@pytest.mark.asyncio
+async def test_fallback_extraction_returns_valid_auditable_contract() -> None:
+    extractor = VacancyRequirementExtractor(Settings(screening_disable_ai=True))
+    result, provider = await extractor.extract(
+        "Backend Developer\nPython and FastAPI\nMinimum 2 years experience"
+    )
+
+    assert result.job_title == "Backend Developer"
+    assert result.requirements
+    assert sum(item.weight for item in result.requirements) == Decimal(100)
+    assert all(item.weight.as_tuple().exponent >= -2 for item in result.requirements)
+    assert provider == {
+        "provider": "deterministic-fallback",
+        "model": "none",
+        "prompt_version": "vacancy-requirements-openai-v1",
+    }
+    assert any(item.requirement_type == "experience" for item in result.requirements)
+
+
+@pytest.mark.asyncio
+async def test_invalid_provider_schema_is_not_silently_replaced(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    extractor = VacancyRequirementExtractor(Settings(openai_api_key="configured"))
+
+    async def invalid_provider(_source_text: str) -> VacancyExtractionResult:
+        raise ValueError("provider returned invalid structured output")
+
+    monkeypatch.setattr(extractor, "_extract_with_openai", invalid_provider)
+    with pytest.raises(ValueError, match="invalid structured output"):
+        await extractor.extract("Backend Developer")

@@ -31,7 +31,7 @@ yarn-error.log*
 .pnpm-debug.log*
 
 # env files (can opt-in for committing if needed)
-.env*
+.env
 
 # vercel
 .vercel
@@ -39,3 +39,18 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# agents
+.codex
+backend/AGENTS.md
+backend/API.md
+backend/ARCHITECTURE.md
+backend/FLOWS.md
+backend/MVP.md
+backend/OUTPUT_EXAMPLE.md
+backend/OVERVIEW.md
+backend/PHASES.md
+backend/PLANS.md
+backend/SCOPES.md
+backend/TECH_STACKS.md
+change-stack.md

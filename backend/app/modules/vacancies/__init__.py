@@ -1,0 +1,1 @@
+"""Vacancy management domain module."""
