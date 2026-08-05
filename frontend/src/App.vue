@@ -2,7 +2,6 @@
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue';
 import {
   AlertTriangle,
-  Archive,
   ArrowRight,
   BriefcaseBusiness,
   Check,
@@ -11,6 +10,7 @@ import {
   FileText,
   FileUp,
   Menu,
+  Pencil,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -18,6 +18,7 @@ import {
   Sparkles,
   Trash2,
   Upload,
+  UserRoundPlus,
   UsersRound,
   X,
 } from '@lucide/vue';
@@ -25,7 +26,11 @@ import ProcessTimeline from './components/ProcessTimeline.vue';
 import ScoreSummary from './components/ScoreSummary.vue';
 import Sidebar from './components/Sidebar.vue';
 import TransparencyPanel from './components/TransparencyPanel.vue';
+import AgentWorkflowPanel from './components/AgentWorkflowPanel.vue';
+import FeedbackHistory from './components/FeedbackHistory.vue';
+import MarkdownContent from './components/AsyncMarkdownContent.js';
 import { api, apiPaths } from './api';
+import { mergeCanonicalEvidence } from './screening-workflow';
 
 const storedWorkspace = JSON.parse(
   localStorage.getItem('screening-workspace') || '{"organizationId":1,"userId":1}',
@@ -50,8 +55,11 @@ const selectedJob = ref(null);
 const selectedCandidate = ref(null);
 const selectedRun = ref(null);
 const documentStatus = ref(null);
+const documentDetail = ref(null);
+const parsedDocument = ref(null);
 const candidateProfile = ref(null);
 const candidateHistory = ref([]);
+const runFeedback = ref([]);
 const ranking = ref([]);
 const reviewBoard = ref([]);
 const currentDecision = ref(null);
@@ -61,11 +69,12 @@ const smartMapping = ref(null);
 const showJobForm = ref(false);
 const showCandidateForm = ref(false);
 const showCorrectionForm = ref(false);
+const showCandidateEdit = ref(false);
 const jobMode = ref('ai');
 const selectedUpload = ref(null);
-const selectedTargetVacancyId = ref('');
 const vacancyUpload = ref(null);
 const autoQueueInFlight = ref(false);
+const pollingInFlight = ref(false);
 
 const jobForm = reactive({
   title: '',
@@ -82,10 +91,16 @@ const correctionForm = reactive({
   correctedStatus: 'matched',
   comment: '',
 });
+const candidateEditForm = reactive({
+  display_name: '',
+  email: '',
+  phone: '',
+  location: '',
+});
 
 const activeDocument = computed(() => {
   const documents = selectedCandidate.value?.documents || [];
-  return documents.find((document) => document.processing_status === 'ready') || documents[0] || null;
+  return documents[0] || null;
 });
 
 const publishedJobs = computed(() => vacancies.value.filter((item) => item.status === 'published'));
@@ -106,15 +121,6 @@ const metrics = computed(() => ({
   ).length,
 }));
 
-const targetJob = computed(() => {
-  const targetId = Number(
-    selectedRun.value?.vacancy_id
-      || smartMapping.value?.best_match?.vacancy_id
-      || selectedTargetVacancyId.value,
-  );
-  return vacancies.value.find((item) => item.id === targetId) || null;
-});
-
 const canReview = computed(() =>
   selectedRun.value && ['completed', 'manual_review'].includes(selectedRun.value.status),
 );
@@ -131,7 +137,7 @@ const candidateProcessStatus = computed(() =>
 );
 
 const candidateProcessProgress = computed(() =>
-  Number(documentStatus.value?.progress || selectedRun.value?.progress || 0),
+  Number(documentStatus.value?.progress || 0),
 );
 
 function notify(text) {
@@ -183,7 +189,6 @@ function resetJobForm() {
 
 function resetCandidateForm() {
   selectedUpload.value = null;
-  selectedTargetVacancyId.value = '';
   smartMapping.value = null;
 }
 
@@ -195,6 +200,17 @@ function openJobForm() {
 function openCandidateForm() {
   resetCandidateForm();
   showCandidateForm.value = true;
+}
+
+function openCandidateEditor() {
+  if (!selectedCandidate.value) return;
+  Object.assign(candidateEditForm, {
+    display_name: selectedCandidate.value.display_name || '',
+    email: selectedCandidate.value.email || '',
+    phone: selectedCandidate.value.phone || '',
+    location: selectedCandidate.value.location || '',
+  });
+  showCandidateEdit.value = true;
 }
 
 function goToTab(nextTab) {
@@ -391,66 +407,116 @@ async function loadCandidateWorkspace(candidateId) {
   const detail = await run(() => apiPaths.candidate(candidateId));
   if (!detail) return;
   selectedCandidate.value = detail;
-  selectedTargetVacancyId.value = '';
   smartMapping.value = null;
+  selectedRun.value = null;
+  documentStatus.value = null;
+  documentDetail.value = null;
+  parsedDocument.value = null;
+  candidateProfile.value = null;
+  candidateHistory.value = [];
+  runFeedback.value = [];
+  currentDecision.value = null;
   await refreshCandidateData();
+}
+
+let candidateRefreshSequence = 0;
+
+function candidateRequestIsCurrent(candidateId, sequence) {
+  return selectedCandidate.value?.id === candidateId && candidateRefreshSequence === sequence;
+}
+
+async function fetchRunWorkspace(runId) {
+  const runResult = await apiPaths.run(runId);
+  const [evidenceResult, feedbackResult] = await Promise.all([
+    runResult.criteria?.length ? apiPaths.runEvidence(runId).catch(() => null) : null,
+    apiPaths.runFeedback(runId).catch(() => null),
+  ]);
+  return {
+    run: mergeCanonicalEvidence(runResult, evidenceResult),
+    feedback: feedbackResult?.items || [],
+  };
 }
 
 async function refreshCandidateData({ silent = false } = {}) {
   if (!selectedCandidate.value) return;
+  const candidateId = selectedCandidate.value.id;
+  const sequence = ++candidateRefreshSequence;
   try {
-    const candidateId = selectedCandidate.value.id;
     const [detail, history] = await Promise.all([
       apiPaths.candidate(candidateId),
-      api(`/candidates/${candidateId}/screenings?limit=50&offset=0`),
+      apiPaths.candidateHistory(candidateId),
     ]);
+    if (!candidateRequestIsCurrent(candidateId, sequence)) return;
     selectedCandidate.value = detail;
     candidateHistory.value = history.items || [];
 
     const document = activeDocument.value;
     if (document) {
-      documentStatus.value = await api(`/documents/${document.id}/status`);
-      if (documentStatus.value.status === 'ready') {
-        candidateProfile.value = await api(`/candidates/${candidateId}/profile`).catch(() => null);
-        await refreshSmartMapping();
+      const [statusResult, detailResult] = await Promise.all([
+        apiPaths.documentStatus(document.id),
+        apiPaths.document(document.id),
+      ]);
+      if (!candidateRequestIsCurrent(candidateId, sequence)) return;
+      documentStatus.value = statusResult;
+      documentDetail.value = detailResult;
+
+      if (['ready', 'manual_review'].includes(statusResult.status)) {
+        const [profileResult, parsedResult, mappingResult] = await Promise.all([
+          apiPaths.candidateProfile(candidateId).catch(() => null),
+          apiPaths.parsedDocument(document.id).catch(() => null),
+          statusResult.status === 'ready'
+            ? refreshSmartMapping({ candidateId, silent: true })
+            : null,
+        ]);
+        if (!candidateRequestIsCurrent(candidateId, sequence)) return;
+        candidateProfile.value = profileResult;
+        parsedDocument.value = parsedResult;
+        if (mappingResult) smartMapping.value = mappingResult;
+      } else {
+        candidateProfile.value = null;
+        parsedDocument.value = null;
+        smartMapping.value = null;
       }
     } else {
       documentStatus.value = null;
+      documentDetail.value = null;
+      parsedDocument.value = null;
       candidateProfile.value = null;
+      smartMapping.value = null;
     }
 
-    const preferredRunId = smartMapping.value?.best_match?.run_id
-      || smartMapping.value?.matches?.find((item) => ['processing', 'queued'].includes(item.status))?.run_id
-      || candidateHistory.value[0]?.id;
-    if (preferredRunId && selectedRun.value?.id !== preferredRunId) {
-      selectedRun.value = await apiPaths.run(preferredRunId);
+    const preferredRunId = documentStatus.value?.status === 'ready'
+      ? smartMapping.value?.best_match?.run_id
+        || smartMapping.value?.matches?.find((item) => ['processing', 'queued'].includes(item.status))?.run_id
+        || candidateHistory.value[0]?.id
+      : null;
+    if (preferredRunId) {
+      const workspaceResult = await fetchRunWorkspace(preferredRunId);
+      if (!candidateRequestIsCurrent(candidateId, sequence)) return;
+      selectedRun.value = workspaceResult.run;
+      runFeedback.value = workspaceResult.feedback;
     } else if (!preferredRunId) {
       selectedRun.value = null;
+      runFeedback.value = [];
     }
   } catch (err) {
     if (!silent) fail(err);
   }
 }
 
-async function refreshSmartMapping() {
+async function refreshSmartMapping({ candidateId = selectedCandidate.value?.id, silent = false } = {}) {
   if (
     autoQueueInFlight.value ||
-    !selectedCandidate.value ||
-    !activeDocument.value ||
-    activeDocument.value.processing_status !== 'ready'
-  ) return;
+    !candidateId ||
+    documentStatus.value?.status !== 'ready'
+  ) return null;
 
   autoQueueInFlight.value = true;
   try {
-    smartMapping.value = await api(`/candidates/${selectedCandidate.value.id}/smart-match`, {
-      method: 'POST',
-      body: JSON.stringify({}),
-    });
-    if (smartMapping.value?.best_match) {
-      selectedTargetVacancyId.value = smartMapping.value.best_match.vacancy_id;
-    }
+    return await apiPaths.smartMatch(candidateId);
   } catch (err) {
-    fail(err);
+    if (!silent) fail(err);
+    return null;
   } finally {
     autoQueueInFlight.value = false;
   }
@@ -491,20 +557,25 @@ async function removeDocument() {
   if (result === null) await refreshCandidateData();
 }
 
-async function archiveCandidate() {
-  if (!selectedCandidate.value || !window.confirm('Arsipkan kandidat ini?')) return;
+async function deleteCandidate(candidate = selectedCandidate.value) {
+  if (!candidate) return;
+  if (!window.confirm(`Hapus ${candidate.display_name}? Proses CV dan screening yang berjalan akan dihentikan.`)) return;
   const result = await run(
-    () => api(`/candidates/${selectedCandidate.value.id}`, { method: 'DELETE' }),
-    'Kandidat sudah diarsipkan.',
+    () => apiPaths.deleteCandidate(candidate.id),
+    'Kandidat dan data CV terkait sudah dihapus.',
   );
   if (result === null) {
-    selectedCandidate.value = null;
+    if (selectedCandidate.value?.id === candidate.id) selectedCandidate.value = null;
     await refreshAll();
   }
 }
 
 async function openRun(runId) {
-  selectedRun.value = await run(() => apiPaths.run(runId));
+  const workspaceResult = await run(() => fetchRunWorkspace(runId));
+  if (workspaceResult) {
+    selectedRun.value = workspaceResult.run;
+    runFeedback.value = workspaceResult.feedback;
+  }
 }
 
 async function retryRun() {
@@ -513,7 +584,26 @@ async function retryRun() {
     () => api(`/screening-runs/${selectedRun.value.id}/retry`, { method: 'POST' }),
     'Penilaian ulang dimulai.',
   );
-  if (response?.id) selectedRun.value = await apiPaths.run(response.id);
+  if (response?.id) await openRun(response.id);
+}
+
+async function saveCandidateEdit() {
+  if (!selectedCandidate.value) return;
+  const payload = {
+    display_name: candidateEditForm.display_name.trim(),
+    email: candidateEditForm.email.trim() || null,
+    phone: candidateEditForm.phone.trim() || null,
+    location: candidateEditForm.location.trim() || null,
+  };
+  const updated = await run(
+    () => apiPaths.updateCandidate(selectedCandidate.value.id, payload),
+    'Data kandidat berhasil diperbarui.',
+  );
+  if (!updated) return;
+  selectedCandidate.value = updated;
+  showCandidateEdit.value = false;
+  await refreshAll();
+  await refreshCandidateData({ silent: true });
 }
 
 async function openCandidateFromReview(item) {
@@ -569,7 +659,11 @@ async function saveCorrection() {
     }),
     'Koreksi HR berhasil disimpan.',
   );
-  if (record) showCorrectionForm.value = false;
+  if (record) {
+    showCorrectionForm.value = false;
+    const feedbackResult = await apiPaths.runFeedback(selectedRun.value.id).catch(() => null);
+    runFeedback.value = feedbackResult?.items || runFeedback.value;
+  }
 }
 
 async function exportEvaluation() {
@@ -627,12 +721,18 @@ function decisionLabel(value) {
   return labels[value] || value || 'Belum diputuskan';
 }
 
+function vacancyTitle(vacancyId) {
+  return vacancies.value.find((item) => item.id === Number(vacancyId))?.title || `Posisi #${vacancyId}`;
+}
+
 let pollingTimer;
 
 onMounted(async () => {
   await refreshAll();
   pollingTimer = window.setInterval(async () => {
     if (
+      !pollingInFlight.value
+      &&
       selectedCandidate.value
       && (
         candidateProcessStatus.value !== 'ready'
@@ -640,7 +740,12 @@ onMounted(async () => {
         || smartMappingIsActive.value
       )
     ) {
-      await refreshCandidateData({ silent: true });
+      pollingInFlight.value = true;
+      try {
+        await refreshCandidateData({ silent: true });
+      } finally {
+        pollingInFlight.value = false;
+      }
     }
   }, 5000);
 });
@@ -717,7 +822,7 @@ onUnmounted(() => {
           <div class="section-heading horizontal-heading">
             <div>
               <h2>Upload CV Kandidat</h2>
-              <p>Tambahkan data kandidat, pilih posisi tujuan, lalu sistem memproses CV secara otomatis.</p>
+              <p>Upload CV saja. Sistem mengekstrak profil dan memilih posisi paling sesuai secara otomatis.</p>
             </div>
             <span v-if="health?.status" :class="['service-state', health.status]">
               Sistem {{ health.status === 'ok' ? 'siap' : 'perlu diperiksa' }}
@@ -883,7 +988,7 @@ onUnmounted(() => {
                 <p>Urutan memakai hasil terbaru yang sesuai dengan kriteria aktif.</p>
               </div>
               <div class="inline-actions">
-                <button class="secondary-button" type="button" @click="openCandidateForm(selectedJob.id)">
+                <button class="secondary-button" type="button" @click="openCandidateForm()">
                   <UserRoundPlus :size="16" /> Tambah kandidat
                 </button>
                 <button
@@ -910,7 +1015,7 @@ onUnmounted(() => {
                   <b>{{ item.candidate_name }}</b>
                   <small>{{ recommendationLabel(item.ai_recommendation) }}</small>
                 </span>
-                <strong class="table-score">{{ Math.round(Number(item.final_score)) }}</strong>
+                <strong class="table-score">{{ Math.round(Number(item.competitiveness_score ?? item.final_score)) }}</strong>
                 <span :class="['status-badge', item.hr_decision ? 'positive' : 'info']">
                   {{ item.hr_decision ? `HR: ${decisionLabel(item.hr_decision)}` : 'Belum diputuskan' }}
                 </span>
@@ -944,23 +1049,33 @@ onUnmounted(() => {
           </label>
 
           <div v-if="filteredCandidates.length" class="candidate-table">
-            <button
+            <div
               v-for="candidate in filteredCandidates"
               :key="candidate.id"
-              type="button"
-              @click="selectCandidate(candidate)"
+              class="candidate-row"
             >
-              <span class="candidate-avatar">{{ candidate.display_name.slice(0, 2).toUpperCase() }}</span>
-              <span class="candidate-cell">
-                <b>{{ candidate.display_name }}</b>
-                <small>{{ candidate.location || 'Lokasi belum diisi' }}</small>
-              </span>
-              <span :class="['status-badge', candidate.latest_document_status === 'ready' ? 'positive' : 'info']">
-                {{ statusLabel(candidate.latest_document_status || candidate.status) }}
-              </span>
-              <span>{{ candidate.document_count }} CV</span>
-              <ArrowRight :size="16" />
-            </button>
+              <button class="candidate-open" type="button" @click="selectCandidate(candidate)">
+                <span class="candidate-avatar">{{ candidate.display_name.slice(0, 2).toUpperCase() }}</span>
+                <span class="candidate-cell">
+                  <b>{{ candidate.display_name }}</b>
+                  <small>{{ candidate.location || 'Lokasi belum diisi' }}</small>
+                </span>
+                <span :class="['status-badge', candidate.latest_document_status === 'ready' ? 'positive' : 'info']">
+                  {{ statusLabel(candidate.latest_document_status || candidate.status) }}
+                </span>
+                <span>{{ candidate.document_count }} CV</span>
+                <ArrowRight :size="16" />
+              </button>
+              <button
+                class="icon-button danger"
+                type="button"
+                :aria-label="`Hapus ${candidate.display_name}`"
+                :title="`Hapus ${candidate.display_name}`"
+                @click="deleteCandidate(candidate)"
+              >
+                <Trash2 :size="16" />
+              </button>
+            </div>
           </div>
           <div v-else class="empty-state">
             <UsersRound :size="28" />
@@ -979,10 +1094,17 @@ onUnmounted(() => {
               <span class="candidate-avatar large">{{ selectedCandidate.display_name.slice(0, 2).toUpperCase() }}</span>
               <span>
                 <h1>{{ selectedCandidate.display_name }}</h1>
-                <p>{{ selectedCandidate.email || 'Email belum diisi' }}</p>
+                <p>
+                  {{ selectedCandidate.email || 'Email belum tersedia' }}
+                  <template v-if="selectedCandidate.phone"> · {{ selectedCandidate.phone }}</template>
+                  <template v-if="selectedCandidate.location"> · {{ selectedCandidate.location }}</template>
+                </p>
               </span>
             </div>
             <div class="header-actions">
+              <button class="secondary-button" type="button" @click="openCandidateEditor">
+                <Pencil :size="16" /> Koreksi profil
+              </button>
               <button
                 v-if="candidateProcessStatus === 'failed'"
                 class="secondary-button"
@@ -991,8 +1113,8 @@ onUnmounted(() => {
               >
                 <RotateCcw :size="16" /> Coba lagi
               </button>
-              <button class="icon-button" type="button" title="Arsipkan kandidat" @click="archiveCandidate">
-                <Archive :size="17" />
+              <button class="icon-button danger" type="button" title="Hapus kandidat" @click="deleteCandidate()">
+                <Trash2 :size="17" />
               </button>
             </div>
           </header>
@@ -1004,6 +1126,16 @@ onUnmounted(() => {
                 :status="candidateProcessStatus"
                 :progress="candidateProcessProgress"
                 :failure-code="documentStatus?.failure_code"
+              />
+
+              <AgentWorkflowPanel
+                v-if="activeDocument"
+                :document-status="documentStatus"
+                :document-detail="documentDetail"
+                :parsed-document="parsedDocument"
+                :profile="candidateProfile"
+                :smart-mapping="smartMapping"
+                :run="selectedRun"
               />
               <section v-else class="process-card">
                 <div class="section-heading">
@@ -1048,6 +1180,8 @@ onUnmounted(() => {
                 :run="selectedRun"
                 @correct="openCorrection"
               />
+
+              <FeedbackHistory :items="runFeedback" />
 
               <section v-if="canReview" class="decision-panel">
                 <div class="section-heading">
@@ -1095,7 +1229,7 @@ onUnmounted(() => {
                 <div v-if="smartMapping?.best_match" class="best-match">
                   <span>Posisi paling sesuai</span>
                   <b>{{ smartMapping.best_match.vacancy_title }}</b>
-                  <strong>{{ Math.round(Number(smartMapping.best_match.final_score || 0)) }}</strong>
+                  <strong>{{ Math.round(Number(smartMapping.best_match.competitiveness_score ?? smartMapping.best_match.final_score ?? 0)) }}</strong>
                   <small>
                     {{ recommendationLabel(smartMapping.best_match.recommendation) }}
                     · Confidence {{ Math.round(Number(smartMapping.best_match.confidence_score || 0)) }}%
@@ -1128,7 +1262,7 @@ onUnmounted(() => {
                       <b>{{ match.vacancy_title }}</b>
                       <small>{{ statusLabel(match.status) }}</small>
                     </span>
-                    <strong>{{ match.final_score == null ? '-' : Math.round(Number(match.final_score)) }}</strong>
+                    <strong>{{ (match.competitiveness_score ?? match.final_score) == null ? '-' : Math.round(Number(match.competitiveness_score ?? match.final_score)) }}</strong>
                   </button>
                 </div>
               </section>
@@ -1136,7 +1270,10 @@ onUnmounted(() => {
               <section v-if="candidateProfile" class="side-panel">
                 <div class="section-heading">
                   <h2>Profil dari CV</h2>
-                  <p>{{ candidateProfile.summary || 'Ringkasan belum tersedia.' }}</p>
+                  <MarkdownContent
+                    class="profile-summary"
+                    :content="candidateProfile.summary || 'Ringkasan belum tersedia.'"
+                  />
                 </div>
                 <dl class="profile-facts">
                   <div>
@@ -1167,10 +1304,10 @@ onUnmounted(() => {
                     @click="openRun(history.id)"
                   >
                     <span>
-                      <b>{{ recommendationLabel(history.recommendation) }}</b>
-                      <small>{{ statusLabel(history.status) }}</small>
+                      <b>{{ vacancyTitle(history.vacancy_id) }}</b>
+                      <small>{{ recommendationLabel(history.recommendation) }} · {{ statusLabel(history.status) }}</small>
                     </span>
-                    <strong>{{ history.final_score == null ? '-' : Math.round(Number(history.final_score)) }}</strong>
+                    <strong>{{ (history.competitiveness_score ?? history.final_score) == null ? '-' : Math.round(Number(history.competitiveness_score ?? history.final_score)) }}</strong>
                   </button>
                 </div>
               </section>
@@ -1190,9 +1327,9 @@ onUnmounted(() => {
     </main>
 
     <div
-      v-if="showJobForm || showCandidateForm || settingsOpen || showCorrectionForm"
+      v-if="showJobForm || showCandidateForm || settingsOpen || showCorrectionForm || showCandidateEdit"
       class="modal-overlay"
-      @click.self="showJobForm = showCandidateForm = settingsOpen = showCorrectionForm = false"
+      @click.self="showJobForm = showCandidateForm = settingsOpen = showCorrectionForm = showCandidateEdit = false"
     >
       <form v-if="showJobForm" class="modal-card job-modal" @submit.prevent="createJob">
         <header class="modal-header">
@@ -1310,6 +1447,42 @@ onUnmounted(() => {
           <button class="secondary-button" type="button" @click="showCandidateForm = false">Batal</button>
           <button class="primary-button" type="submit" :disabled="busy || !selectedUpload">
             Upload & Proses Otomatis
+          </button>
+        </footer>
+      </form>
+
+      <form v-else-if="showCandidateEdit" class="modal-card candidate-edit-modal" @submit.prevent="saveCandidateEdit">
+        <header class="modal-header">
+          <div><Pencil :size="21" /><h2>Koreksi Profil Kandidat</h2></div>
+          <button class="icon-button" type="button" aria-label="Tutup" @click="showCandidateEdit = false">
+            <X :size="17" />
+          </button>
+        </header>
+        <p class="modal-intro">
+          Gunakan formulir ini hanya jika identitas yang diekstrak dari CV kurang tepat.
+        </p>
+        <div class="form-grid">
+          <label>
+            Nama kandidat
+            <input v-model="candidateEditForm.display_name" required minlength="2" />
+          </label>
+          <label>
+            Email
+            <input v-model="candidateEditForm.email" type="email" placeholder="nama@email.com" />
+          </label>
+          <label>
+            Nomor telepon
+            <input v-model="candidateEditForm.phone" placeholder="+62..." />
+          </label>
+          <label>
+            Lokasi
+            <input v-model="candidateEditForm.location" placeholder="Kota domisili" />
+          </label>
+        </div>
+        <footer class="modal-actions">
+          <button class="secondary-button" type="button" @click="showCandidateEdit = false">Batal</button>
+          <button class="primary-button" type="submit" :disabled="busy || !candidateEditForm.display_name.trim()">
+            Simpan Perubahan
           </button>
         </footer>
       </form>

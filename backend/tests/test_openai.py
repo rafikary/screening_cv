@@ -32,13 +32,13 @@ async def test_custom_openai_base_url_uses_chat_completions_structured_output() 
             )
 
     class Completions:
-        async def parse(self, **kwargs: Any) -> Any:
+        async def create(self, **kwargs: Any) -> Any:
             calls.update(kwargs)
             return SimpleNamespace(
                 choices=[
                     SimpleNamespace(
                         message=SimpleNamespace(
-                            parsed=ExampleOutput(value="ok"),
+                            content='{"value":"ok"}',
                             refusal=None,
                         )
                     )
@@ -68,17 +68,17 @@ async def test_custom_openai_base_url_uses_chat_completions_structured_output() 
     )
 
     assert result == ExampleOutput(value="ok")
-    assert calls["response_format"] is ExampleOutput
-    assert calls["messages"] == [
-        {"role": "system", "content": "Return the requested schema."},
-        {"role": "user", "content": "test"},
-    ]
+    assert calls["response_format"] == {"type": "json_object"}
+    assert calls["messages"][0]["role"] == "system"
+    assert "Return the requested schema." in calls["messages"][0]["content"]
+    assert '"value"' in calls["messages"][0]["content"]
+    assert calls["messages"][1] == {"role": "user", "content": "test"}
 
 
 @pytest.mark.asyncio
 async def test_malformed_gateway_response_becomes_retryable_domain_error() -> None:
     class Completions:
-        async def parse(self, **_kwargs: Any) -> Any:
+        async def create(self, **_kwargs: Any) -> Any:
             raise TypeError("'NoneType' object is not iterable")
 
     client = SimpleNamespace(

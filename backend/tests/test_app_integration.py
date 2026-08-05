@@ -97,6 +97,31 @@ def test_phase_six_screening_routes_are_registered_and_scoped() -> None:
             for parameter in operation.get("parameters", [])
         )
 
+    run_schema = app.openapi()["components"]["schemas"]["ScreeningRunResponse"]
+    assert "orchestrator_version" in run_schema["properties"]
+    assert "orchestration_details" in run_schema["properties"]
+    assert "competitiveness_score" in run_schema["properties"]
+    assert "eligibility_status" in run_schema["properties"]
+    assert "must_have_met" in run_schema["properties"]
+    assert "must_have_total" in run_schema["properties"]
+    assert "critical_missing" in run_schema["properties"]
+    assert "unclear_requirements" in run_schema["properties"]
+    assert "strengths" in run_schema["properties"]
+    assert "scoring_profile" in run_schema["properties"]
+    assert "scoring_dimensions" in run_schema["properties"]
+    assert "confidence_details" in run_schema["properties"]
+    assert "critic_version" in run_schema["properties"]
+    assert "evidence_critic" in run_schema["properties"]
+    assert "recruiter_summary" in run_schema["properties"]
+    criterion_schema = app.openapi()["components"]["schemas"][
+        "ScreeningCriterionResponse"
+    ]
+    assert "score_dimension" in criterion_schema["properties"]
+    assert "configured_weight" in criterion_schema["properties"]
+    assert "specialist_name" in criterion_schema["properties"]
+    assert "specialist_version" in criterion_schema["properties"]
+    assert "specialist_analysis" in criterion_schema["properties"]
+
 
 def test_phase_seven_review_feedback_routes_are_registered_and_scoped() -> None:
     paths = app.openapi()["paths"]

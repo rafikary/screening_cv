@@ -19,6 +19,7 @@ dependencies = [
     "uvicorn>=0.52.0",
     "llama-cloud>=2.13.0",
     "openai>=2.21.0",
+    "agno>=2.8.6",
 ]
 
 [dependency-groups]

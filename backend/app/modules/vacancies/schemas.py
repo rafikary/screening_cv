@@ -1,3 +1,4 @@
+import re
 from decimal import Decimal
 from typing import Any, Literal
 
@@ -11,6 +12,7 @@ ALLOWED_REQUIREMENT_TYPES = {
     "skill",
     "experience",
     "education",
+    "achievement",
     "certification",
     "language",
     "location",
@@ -19,6 +21,21 @@ ALLOWED_REQUIREMENT_TYPES = {
     "availability",
     "custom",
 }
+
+_PROHIBITED_CULTURE_FIT_PATTERNS = (
+    r"\bcultur(?:e|al)\s*(?:fit|match|alignment|add)\b",
+    r"\bfit\s+(?:with|to)\s+(?:our|the|company)\s+culture\b",
+    r"\b(?:cocok|kesesuaian|selaras)\s+(?:dengan\s+)?budaya\b",
+    r"\bbudaya\s+(?:perusahaan|organisasi|kami)\b",
+)
+
+
+def contains_prohibited_culture_fit(*values: str | None) -> bool:
+    text = " ".join(value for value in values if value)
+    return any(
+        re.search(pattern, text, flags=re.IGNORECASE)
+        for pattern in _PROHIBITED_CULTURE_FIT_PATTERNS
+    )
 
 
 class RequirementInput(BaseModel):
@@ -30,7 +47,9 @@ class RequirementInput(BaseModel):
     description: str | None = None
     required: bool = True
     weight: Decimal = Field(ge=0, le=100, max_digits=6, decimal_places=2)
-    minimum_value: Decimal | None = Field(default=None, ge=0, max_digits=12, decimal_places=2)
+    minimum_value: Decimal | None = Field(
+        default=None, ge=0, max_digits=12, decimal_places=2
+    )
     unit: str | None = Field(default=None, max_length=64)
     evidence: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
@@ -43,10 +62,29 @@ class RequirementInput(BaseModel):
             raise ValueError(f"Unsupported requirement type: {value}")
         return normalized
 
-    @field_validator("name", "canonical_name", "description", "unit", "evidence", mode="before")
+    @field_validator(
+        "name", "canonical_name", "description", "unit", "evidence", mode="before"
+    )
     @classmethod
     def trim_text(cls, value: object) -> object:
         return value.strip() if isinstance(value, str) else value
+
+    @model_validator(mode="after")
+    def reject_culture_fit(self) -> "RequirementInput":
+        if contains_prohibited_culture_fit(
+            self.name,
+            self.canonical_name,
+            self.description,
+            self.evidence,
+        ):
+            raise ValueError(
+                "Culture fit cannot be used as a screening requirement; use an "
+                "explicit observable behavior such as cross-functional work, "
+                "delivery ownership, or stakeholder communication"
+            )
+        if self.requirement_type == "skill":
+            self.required = False
+        return self
 
 
 class RequirementCollection(BaseModel):

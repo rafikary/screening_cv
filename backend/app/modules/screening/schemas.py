@@ -14,6 +14,8 @@ ConfidenceLevel = Literal["high", "medium", "low", "manual_review_required"]
 Recommendation = Literal[
     "strong_match", "good_match", "possible_match", "low_match", "manual_review"
 ]
+EligibilityStatus = Literal["eligible", "needs_review", "not_eligible"]
+EvidenceStrengthLabel = Literal["weak", "moderate", "strong"]
 SmartMatchStatus = Literal[
     "queued",
     "processing",
@@ -69,6 +71,8 @@ class ScreeningEvidenceResponse(BaseModel):
     source_page: int
     end_page: int | None
     section: str
+    evidence_type: str
+    strength: EvidenceStrengthLabel
     quoted_text: str | None
     matched_by: list[str]
     dense_score: Decimal | None
@@ -96,9 +100,48 @@ class ScreeningCriterionResponse(BaseModel):
     rule_score: Decimal | None
     semantic_score: Decimal | None
     llm_score: Decimal | None
+    rubric_rating: int | None
+    score_dimension: str
+    configured_weight: Decimal
     reason: str
+    missing_information: list[str]
     evaluation_method: str
+    specialist_name: str | None
+    specialist_version: str | None
+    specialist_analysis: dict[str, object]
     evidence: list[ScreeningEvidenceResponse] = Field(default_factory=list)
+
+
+class RecruiterCandidateSummary(BaseModel):
+    final_score: Decimal
+    competitiveness_score: Decimal
+    eligibility: EligibilityStatus
+    recommendation: Recommendation
+    confidence: Decimal
+
+
+class RecruiterStrongMatch(BaseModel):
+    requirement_id: int
+    requirement: str
+    evidence: str | None
+
+
+class RecruiterGap(BaseModel):
+    requirement_id: int
+    requirement: str
+    status: MatchStatus
+    evidence: str | None
+
+
+class RecruiterSummaryResponse(BaseModel):
+    schema_version: Literal["recruiter-summary-v1"]
+    candidate_summary: RecruiterCandidateSummary
+    category_scores: dict[str, Decimal]
+    strong_matches: list[RecruiterStrongMatch]
+    gaps: list[RecruiterGap]
+    unknowns: list[str]
+    interview_questions: list[str]
+    decision_explanation: str
 
 
 class ScreeningRunResponse(BaseModel):
@@ -117,7 +160,15 @@ class ScreeningRunResponse(BaseModel):
     max_attempts: int
     failure_code: str | None
     final_score: Decimal | None
+    competitiveness_score: Decimal | None
+    eligibility_status: EligibilityStatus | None
+    must_have_met: int | None
+    must_have_total: int | None
+    critical_missing: list[str]
+    unclear_requirements: list[str]
+    strengths: list[str]
     confidence_score: Decimal | None
+    confidence_details: dict[str, object]
     confidence_level: ConfidenceLevel | None
     recommendation: Recommendation | None
     scoring_version: str
@@ -132,6 +183,13 @@ class ScreeningRunResponse(BaseModel):
     embedding_model: str
     evaluator_provider: str
     evaluator_model: str
+    orchestrator_version: str | None
+    critic_version: str | None
+    evidence_critic: dict[str, object]
+    scoring_profile: str | None
+    scoring_dimensions: dict[str, object]
+    recruiter_summary: RecruiterSummaryResponse | None
+    orchestration_details: dict[str, object]
     retry_of_run_id: int | None
     source_deleted_at: datetime | None
     available_at: datetime
@@ -157,6 +215,8 @@ class ScreeningRunSummary(BaseModel):
     status: ScreeningStatus
     progress: int
     final_score: Decimal | None
+    competitiveness_score: Decimal | None
+    eligibility_status: EligibilityStatus | None
     confidence_score: Decimal | None
     confidence_level: ConfidenceLevel | None
     recommendation: Recommendation | None
@@ -182,6 +242,8 @@ class CandidateSmartMatchItem(BaseModel):
     status: ScreeningStatus
     progress: int
     final_score: Decimal | None
+    competitiveness_score: Decimal | None
+    eligibility_status: EligibilityStatus | None
     confidence_score: Decimal | None
     confidence_level: ConfidenceLevel | None
     recommendation: Recommendation | None
@@ -205,6 +267,8 @@ class ScreeningRankingItem(BaseModel):
     candidate_name: str
     document_id: int
     final_score: Decimal
+    competitiveness_score: Decimal
+    eligibility_status: EligibilityStatus | None
     confidence_score: Decimal
     confidence_level: ConfidenceLevel
     recommendation: Recommendation

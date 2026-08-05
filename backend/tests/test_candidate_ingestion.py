@@ -12,11 +12,13 @@ from app.core.supabase import SupabaseStorageError
 from app.models.audit import AuditLog
 from app.models.candidate import Candidate, CandidateDocument, DocumentProcessingJob
 from app.models.parsing import ParsedDocument
+from app.modules.candidates import service as candidate_service
 from app.modules.candidates.schemas import CandidateCreate, CandidatePatch
 from app.modules.candidates.service import (
     CandidateNotFoundError,
     archive_candidate,
     create_candidate,
+    delete_candidate,
     get_candidate_model,
 )
 from app.modules.documents.queue import claim_next_job, fail_job
@@ -333,6 +335,90 @@ async def test_candidate_archive_cancels_active_document_jobs() -> None:
     )
     assert "UPDATE screening_runs" in sql
     assert "screening_runs.organization_id" in sql
+
+
+@pytest.mark.asyncio
+async def test_candidate_delete_archives_before_deleting_every_live_document(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    candidate = _candidate()
+    now = datetime.now(UTC)
+    first = CandidateDocument(
+        id=10,
+        organization_id=2,
+        candidate_id=5,
+        file_name="first.pdf",
+        mime_type="application/pdf",
+        file_size=12,
+        file_hash="a" * 64,
+        storage_bucket="candidate-cvs",
+        storage_path="organizations/2/candidates/5/documents/v1/first.pdf",
+        document_version=1,
+        processing_status="processing",
+        processing_generation=1,
+        created_at=now,
+        updated_at=now,
+    )
+    second = CandidateDocument(
+        id=11,
+        organization_id=2,
+        candidate_id=5,
+        file_name="second.pdf",
+        mime_type="application/pdf",
+        file_size=12,
+        file_hash="b" * 64,
+        storage_bucket="candidate-cvs",
+        storage_path="organizations/2/candidates/5/documents/v2/second.pdf",
+        document_version=2,
+        processing_status="ready",
+        processing_generation=1,
+        created_at=now,
+        updated_at=now,
+    )
+    candidate.documents = [first, second]
+    session = FakeSession([candidate])
+    archived: list[int] = []
+    deleted_documents: list[int] = []
+
+    async def fake_archive(
+        _session: object,
+        _organization_id: int,
+        candidate_id: int,
+        _actor_user_id: int | None,
+    ) -> None:
+        archived.append(candidate_id)
+
+    async def fake_delete_document(
+        _session: object,
+        _storage: object,
+        _vector_store: object,
+        _organization_id: int,
+        document_id: int,
+        _actor_user_id: int | None,
+    ) -> None:
+        deleted_documents.append(document_id)
+
+    monkeypatch.setattr(candidate_service, "archive_candidate", fake_archive)
+    monkeypatch.setattr(
+        "app.modules.documents.service.delete_candidate_document",
+        fake_delete_document,
+    )
+
+    await delete_candidate(
+        session,  # type: ignore[arg-type]
+        FakeStorage(),  # type: ignore[arg-type]
+        object(),  # type: ignore[arg-type]
+        2,
+        5,
+        None,
+    )
+
+    assert archived == [5]
+    assert deleted_documents == [10, 11]
+    assert any(
+        isinstance(item, AuditLog) and item.action == "candidate.deleted"
+        for item in session.added
+    )
 
 
 @pytest.mark.asyncio

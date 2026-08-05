@@ -195,7 +195,9 @@ def _context(requirements: list[VacancyRequirement] | None = None) -> RetrievalC
     )
 
 
-def _vector_hit(context: RetrievalContext, chunk: DocumentChunk, distance: float) -> VectorSearchHit:
+def _vector_hit(
+    context: RetrievalContext, chunk: DocumentChunk, distance: float
+) -> VectorSearchHit:
     return VectorSearchHit(
         id=chunk.vector_store_id or "",
         document=chunk.content,
@@ -240,7 +242,44 @@ def test_criterion_queries_are_separate_versioned_and_type_specific() -> None:
     assert experience.text != skill.text
 
 
-def test_keyword_tokenization_preserves_technical_terms_and_exact_match_ranks_first() -> None:
+def test_education_and_achievement_queries_include_equivalent_evidence_sections() -> (
+    None
+):
+    education = generate_criterion_query(
+        _requirement(
+            32, "Computer Science or equivalent", requirement_type="education"
+        ),
+        query_version="criterion-query-v2",
+    )
+    achievement = generate_criterion_query(
+        _requirement(33, "API performance impact", requirement_type="achievement"),
+        query_version="criterion-query-v2",
+    )
+
+    assert {"education", "certifications", "projects", "experience"}.issubset(
+        education.preferred_sections
+    )
+    assert "equivalent qualification" in education.text
+    assert {"achievements", "experience", "projects"}.issubset(
+        achievement.preferred_sections
+    )
+    assert "demonstrated impact" in achievement.text
+
+
+def test_domain_query_searches_conceptually_equivalent_business_processes() -> None:
+    domain = generate_criterion_query(
+        _requirement(34, "ERP", requirement_type="domain_knowledge"),
+        query_version="criterion-query-v3",
+    )
+
+    assert "conceptually equivalent" in domain.text
+    assert "business processes and workflows" in domain.text
+    assert {"experience", "projects", "summary"}.issubset(domain.preferred_sections)
+
+
+def test_keyword_tokenization_preserves_technical_terms_and_exact_match_ranks_first() -> (
+    None
+):
     assert tokenize("C++ C# Node.js ASP.NET PostgreSQL") == [
         "c++",
         "c#",
@@ -249,7 +288,9 @@ def test_keyword_tokenization_preserves_technical_terms_and_exact_match_ranks_fi
         "postgresql",
     ]
     context = _context()
-    query = generate_criterion_query(context.requirements[0], query_version="criterion-query-v1")
+    query = generate_criterion_query(
+        context.requirements[0], query_version="criterion-query-v1"
+    )
 
     hits = keyword_search(context.chunks, query, limit=5)
 
@@ -335,12 +376,16 @@ async def test_openrouter_batches_search_query_embeddings() -> None:
 
 
 @pytest.mark.asyncio
-async def test_openrouter_omits_optional_input_type_for_default_nemotron_route() -> None:
+async def test_openrouter_omits_optional_input_type_for_default_nemotron_route() -> (
+    None
+):
     requests: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         requests.append(request)
-        return httpx.Response(200, json={"data": [{"index": 0, "embedding": [1.0, 0.0]}]})
+        return httpx.Response(
+            200, json={"data": [{"index": 0, "embedding": [1.0, 0.0]}]}
+        )
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     provider = OpenRouterEmbeddingProvider(
@@ -402,7 +447,12 @@ async def test_chroma_query_applies_filters_and_validates_nested_response() -> N
 async def test_chroma_query_rejects_malformed_response_safely() -> None:
     class Collection:
         def query(self, **_kwargs: Any) -> dict[str, Any]:
-            return {"ids": [["id"]], "documents": None, "metadatas": [[]], "distances": [[]]}
+            return {
+                "ids": [["id"]],
+                "documents": None,
+                "metadatas": [[]],
+                "distances": [[]],
+            }
 
     class Client:
         def get_or_create_collection(self, **_kwargs: Any) -> Collection:
@@ -417,7 +467,9 @@ async def test_chroma_query_rejects_malformed_response_safely() -> None:
 
 
 @pytest.mark.asyncio
-async def test_context_loader_builds_scoped_queries_for_every_canonical_record() -> None:
+async def test_context_loader_builds_scoped_queries_for_every_canonical_record() -> (
+    None
+):
     context = _context()
 
     class Session:
@@ -543,7 +595,9 @@ async def test_retrieval_uses_persisted_model_strict_filters_and_canonical_evide
 
     provider = Provider()
 
-    def provider_factory(_settings: Settings, provider_name: str, model_name: str) -> Provider:
+    def provider_factory(
+        _settings: Settings, provider_name: str, model_name: str
+    ) -> Provider:
         provider_arguments.append((provider_name, model_name))
         return provider
 
@@ -607,7 +661,9 @@ async def test_retrieval_uses_persisted_model_strict_filters_and_canonical_evide
 
 
 @pytest.mark.asyncio
-async def test_retrieval_returns_explicit_not_found(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_retrieval_returns_explicit_not_found(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     context = _context([_requirement(30, "Kubernetes")])
 
     async def load_context(*_args: Any, **_kwargs: Any) -> RetrievalContext:
@@ -628,7 +684,9 @@ async def test_retrieval_returns_explicit_not_found(monkeypatch: pytest.MonkeyPa
     class Store:
         provider_name = "chroma"
 
-        async def query(self, *_args: Any, **_kwargs: Any) -> list[list[VectorSearchHit]]:
+        async def query(
+            self, *_args: Any, **_kwargs: Any
+        ) -> list[list[VectorSearchHit]]:
             return [[]]
 
     response = await retrieval_service.retrieve_candidate_evidence(
@@ -672,7 +730,9 @@ async def test_retrieval_fails_closed_on_cross_candidate_vector(
     class Store:
         provider_name = "chroma"
 
-        async def query(self, *_args: Any, **_kwargs: Any) -> list[list[VectorSearchHit]]:
+        async def query(
+            self, *_args: Any, **_kwargs: Any
+        ) -> list[list[VectorSearchHit]]:
             return [[leaked_hit]]
 
     with pytest.raises(RetrievalProcessingError) as caught:
@@ -720,7 +780,9 @@ async def test_retrieval_closes_provider_on_dimension_mismatch(
     class Store:
         provider_name = "chroma"
 
-        async def query(self, *_args: Any, **_kwargs: Any) -> list[list[VectorSearchHit]]:
+        async def query(
+            self, *_args: Any, **_kwargs: Any
+        ) -> list[list[VectorSearchHit]]:
             raise AssertionError("vector query must not run")
 
     with pytest.raises(RetrievalProcessingError) as caught:
@@ -767,7 +829,9 @@ async def test_retrieval_api_maps_state_failures_to_controlled_conflict(
     app.dependency_overrides[get_vector_store_adapter] = fake_store
     transport = httpx.ASGITransport(app=app)
     try:
-        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://testserver"
+        ) as client:
             response = await client.post(
                 "/api/v1/vacancies/1/candidates/5/evidence",
                 headers={"X-Organization-Id": "2"},

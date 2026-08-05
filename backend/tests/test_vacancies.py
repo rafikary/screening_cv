@@ -49,6 +49,66 @@ def test_requirement_weights_match_database_precision() -> None:
         RequirementInput(type="skill", name="Python", weight=Decimal("33.333"))
 
 
+def test_requirement_schema_accepts_achievement_type() -> None:
+    requirement = RequirementInput(
+        type="achievement",
+        name="Demonstrated measurable impact",
+        weight=Decimal(10),
+    )
+
+    assert requirement.requirement_type == "achievement"
+
+
+def test_skill_requirements_are_always_optional() -> None:
+    skill = RequirementInput(
+        type="skill",
+        name="Python",
+        required=True,
+        weight=Decimal(50),
+    )
+    experience = RequirementInput(
+        type="experience",
+        name="Relevant experience",
+        required=True,
+        weight=Decimal(50),
+    )
+
+    assert skill.required is False
+    assert experience.required is True
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "Strong culture fit",
+        "Cultural alignment with our team",
+        "Cocok dengan budaya perusahaan",
+    ],
+)
+def test_requirement_schema_rejects_culture_fit(name: str) -> None:
+    with pytest.raises(ValidationError, match="Culture fit cannot be used"):
+        RequirementInput(type="custom", name=name, weight=Decimal(100))
+
+
+def test_fallback_omits_culture_fit_and_preserves_observable_behavior() -> None:
+    extractor = VacancyRequirementExtractor(Settings(_env_file=None))
+
+    result = extractor._fallback(
+        "Project Manager\nStrong culture fit\nWork with cross-functional stakeholders"
+    )
+
+    assert len(result.requirements) == 1
+    assert "cross-functional stakeholders" in (result.requirements[0].evidence or "")
+    assert "culture fit" not in (result.requirements[0].evidence or "").lower()
+
+
+def test_fallback_rejects_vacancy_with_only_culture_fit() -> None:
+    extractor = VacancyRequirementExtractor(Settings(_env_file=None))
+
+    with pytest.raises(ValueError, match="observable requirement"):
+        extractor._fallback("Culture fit")
+
+
 def test_publish_timestamp_is_bound_as_postgresql_timezone_aware() -> None:
     statement = (
         update(VacancyRequirementVersion)
@@ -94,12 +154,51 @@ async def test_fallback_extraction_returns_valid_auditable_contract() -> None:
     assert result.requirements
     assert sum(item.weight for item in result.requirements) == Decimal(100)
     assert all(item.weight.as_tuple().exponent >= -2 for item in result.requirements)
+    assert all(
+        item.required is False
+        for item in result.requirements
+        if item.requirement_type == "skill"
+    )
     assert provider == {
         "provider": "deterministic-fallback",
         "model": "none",
-        "prompt_version": "vacancy-requirements-openai-v1",
+        "prompt_version": "vacancy-requirements-openai-v5",
     }
     assert any(item.requirement_type == "experience" for item in result.requirements)
+
+
+@pytest.mark.asyncio
+async def test_fallback_extraction_detects_education_and_achievement_requirements() -> (
+    None
+):
+    extractor = VacancyRequirementExtractor(Settings(screening_disable_ai=True))
+    result, _provider = await extractor.extract(
+        "Backend Engineer\nBachelor in Computer Science or equivalent experience\n"
+        "Proven track record reducing API latency and improving performance"
+    )
+
+    requirement_types = {item.requirement_type for item in result.requirements}
+    assert "education" in requirement_types
+    assert "achievement" in requirement_types
+    assert sum(item.weight for item in result.requirements) == Decimal(100)
+
+
+@pytest.mark.asyncio
+async def test_fallback_extraction_detects_domain_without_erp_keyword() -> None:
+    extractor = VacancyRequirementExtractor(Settings(screening_disable_ai=True))
+    result, _provider = await extractor.extract(
+        "Business Systems Engineer\nBuild purchase order, inventory tracking, "
+        "approval workflow, and vendor management modules"
+    )
+
+    domain = next(
+        item
+        for item in result.requirements
+        if item.requirement_type == "domain_knowledge"
+    )
+    assert domain.required is False
+    assert "purchase order" in (domain.evidence or "").lower()
+    assert sum(item.weight for item in result.requirements) == Decimal(100)
 
 
 @pytest.mark.asyncio

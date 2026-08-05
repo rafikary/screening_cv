@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field, JsonValue, model_validator
 from app.modules.reviews.schemas import HumanDecision
 from app.modules.screening.schemas import (
     ConfidenceLevel,
+    EligibilityStatus,
     MatchStatus,
     Recommendation,
 )
@@ -91,6 +92,8 @@ class EvaluationExportCriterion(BaseModel):
     requirement_type: str
     is_required: bool
     weight: Decimal
+    score_dimension: str
+    configured_weight: Decimal
     ai_match_status: MatchStatus
     ai_normalized_score: Decimal
     ai_confidence_score: Decimal
@@ -108,15 +111,28 @@ class EvaluationExportItem(BaseModel):
     run_ref: str
     candidate_ref: str
     final_score: Decimal
+    competitiveness_score: Decimal
+    eligibility_status: EligibilityStatus | None
+    must_have_met: int | None
+    must_have_total: int | None
+    critical_missing: list[str]
+    unclear_requirements: list[str]
+    strengths: list[str]
     confidence_score: Decimal
+    confidence_details: dict[str, JsonValue]
     confidence_level: ConfidenceLevel
     ai_recommendation: Recommendation
     hr_decision: HumanDecision | None
     scoring_version: str
+    scoring_profile: str | None
+    scoring_dimensions: dict[str, JsonValue]
     retrieval_version: str
     prompt_version: str
     evaluator_provider: str
     evaluator_model: str
+    critic_version: str | None
+    evidence_critic: dict[str, JsonValue]
+    recruiter_summary: dict[str, JsonValue]
     criteria: list[EvaluationExportCriterion]
     feedback: list[EvaluationExportFeedback]
 

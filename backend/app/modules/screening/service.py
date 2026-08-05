@@ -1,6 +1,7 @@
 import asyncio
 import logging
 from contextlib import suppress
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import cast
@@ -11,7 +12,7 @@ from sqlalchemy.orm import aliased, selectinload
 
 from app.core.settings import Settings
 from app.models.candidate import Candidate, CandidateDocument
-from app.models.indexing import DocumentIndex
+from app.models.indexing import DocumentChunk, DocumentIndex
 from app.models.parsing import CandidateProfile
 from app.models.screening import (
     ScreeningCriterionResult,
@@ -32,14 +33,24 @@ from app.modules.retrieval.service import (
     retrieve_candidate_evidence,
 )
 from app.modules.screening.engine import (
+    apply_main_agent_decision,
     as_decimal,
+    build_recruiter_summary,
     compute_criterion,
     compute_screening,
 )
 from app.modules.screening.providers import (
     EvaluationEvidence,
     EvaluationRequest,
+    EvaluatorMatchStatus,
     EvaluatorProcessingError,
+    EvidenceCriticCriterionInput,
+    EvidenceCriticIssue,
+    EvidenceCriticOutput,
+    EvidenceCriticRequest,
+    EvidenceStrength,
+    FinalCriterionInput,
+    FinalDecisionRequest,
     LLMEvaluationOutput,
     ScreeningEvaluator,
 )
@@ -55,8 +66,10 @@ from app.modules.screening.schemas import (
     CandidateSmartMatchItem,
     CandidateSmartMatchResponse,
     ConfidenceLevel,
+    EligibilityStatus,
     MatchStatus,
     Recommendation,
+    RecruiterSummaryResponse,
     ScreeningBatchResponse,
     ScreeningCandidateInput,
     ScreeningCreateRequest,
@@ -71,8 +84,19 @@ from app.modules.screening.schemas import (
     ScreeningStatus,
     SmartMatchStatus,
 )
+from app.modules.vacancies.schemas import contains_prohibited_culture_fit
 
 logger = logging.getLogger("cv_screening.screening")
+
+
+@dataclass(frozen=True, slots=True)
+class EvaluationBatchResult:
+    evaluations: dict[int, LLMEvaluationOutput]
+    critic_details: dict[str, object]
+
+
+def _evidence_strength_label(value: int) -> EvidenceStrength:
+    return cast(EvidenceStrength, {1: "weak", 2: "moderate", 3: "strong"}[value])
 
 
 class ScreeningNotFoundError(LookupError):
@@ -106,7 +130,27 @@ def _active_requirement_version(vacancy: Vacancy) -> VacancyRequirementVersion:
             "vacancy_requirements_empty",
             "The active vacancy requirement version has no criteria",
         )
+    _ensure_observable_requirements(version)
     return version
+
+
+def _ensure_observable_requirements(version: VacancyRequirementVersion) -> None:
+    prohibited = [
+        requirement.name
+        for requirement in version.requirements
+        if contains_prohibited_culture_fit(
+            requirement.name,
+            requirement.canonical_name,
+            requirement.description,
+            requirement.evidence,
+        )
+    ]
+    if prohibited:
+        raise ScreeningStateError(
+            "prohibited_culture_fit_requirement",
+            "The vacancy contains a culture-fit requirement and must be revised "
+            "into explicit observable behavior before screening",
+        )
 
 
 async def _load_vacancy(
@@ -239,6 +283,11 @@ def _new_run(
         embedding_model=index.embedding_model,
         evaluator_provider=settings.screening_evaluator_provider,
         evaluator_model=settings.screening_evaluator_model,
+        orchestrator_version=settings.screening_orchestrator_version,
+        critic_version=settings.screening_critic_version,
+        evidence_critic_json={},
+        recruiter_summary_json={},
+        orchestration_details_json={},
         created_by=actor_user_id,
     )
 
@@ -343,6 +392,8 @@ def _smart_match_item(
         status=cast(ScreeningStatus, run.status),
         progress=run.progress,
         final_score=run.final_score,
+        competitiveness_score=run.competitiveness_score or run.final_score,
+        eligibility_status=cast(EligibilityStatus | None, run.eligibility_status),
         confidence_score=run.confidence_score,
         confidence_level=cast(ConfidenceLevel | None, run.confidence_level),
         recommendation=cast(Recommendation | None, run.recommendation),
@@ -389,11 +440,11 @@ def _smart_match_response(
         item
         for item in matches
         if item.status in {"completed", "manual_review"}
-        and item.final_score is not None
+        and item.competitiveness_score is not None
     ]
     scored.sort(
         key=lambda item: (
-            item.final_score or Decimal(0),
+            item.competitiveness_score or Decimal(0),
             item.confidence_score or Decimal(0),
             item.vacancy_title.casefold(),
         ),
@@ -566,6 +617,8 @@ def _evidence_response(item: ScreeningEvidence) -> ScreeningEvidenceResponse:
         source_page=item.source_page,
         end_page=item.end_page,
         section=item.section,
+        evidence_type=item.evidence_type,
+        strength=_evidence_strength_label(item.evidence_strength),
         quoted_text=item.quoted_text,
         matched_by=list(item.matched_by_json),
         dense_score=item.dense_score,
@@ -580,6 +633,10 @@ def _evidence_response(item: ScreeningEvidence) -> ScreeningEvidenceResponse:
 
 
 def _criterion_response(item: ScreeningCriterionResult) -> ScreeningCriterionResponse:
+    evaluation_details = item.evaluation_details_json or {}
+    specialist_analysis = evaluation_details.get("specialist", {})
+    if not isinstance(specialist_analysis, dict):
+        specialist_analysis = {}
     return ScreeningCriterionResponse(
         id=item.id,
         requirement_id=item.vacancy_requirement_id,
@@ -595,10 +652,80 @@ def _criterion_response(item: ScreeningCriterionResult) -> ScreeningCriterionRes
         rule_score=item.rule_score,
         semantic_score=item.semantic_score,
         llm_score=item.llm_score,
+        rubric_rating=item.rubric_rating,
+        score_dimension=item.score_dimension,
+        configured_weight=item.configured_weight,
         reason=item.reason,
+        missing_information=list(item.missing_information_json),
         evaluation_method=item.evaluation_method,
+        specialist_name=cast(str | None, evaluation_details.get("specialist_name")),
+        specialist_version=cast(
+            str | None,
+            evaluation_details.get("specialist_version"),
+        ),
+        specialist_analysis=cast(dict[str, object], specialist_analysis),
         evidence=[_evidence_response(evidence) for evidence in item.evidence],
     )
+
+
+def recruiter_summary_response(
+    run: ScreeningRun,
+) -> RecruiterSummaryResponse | None:
+    stored = run.recruiter_summary_json or {}
+    if not stored:
+        return None
+    criterion_by_requirement = {
+        item.vacancy_requirement_id: item for item in run.criterion_results
+    }
+
+    def hydrate(items: object) -> list[dict[str, object]]:
+        if not isinstance(items, list):
+            return []
+        hydrated: list[dict[str, object]] = []
+        for raw in items:
+            if not isinstance(raw, dict):
+                continue
+            requirement_id = raw.get("requirement_id")
+            criterion = (
+                criterion_by_requirement.get(requirement_id)
+                if isinstance(requirement_id, int)
+                else None
+            )
+            selected = (
+                next(
+                    (
+                        evidence
+                        for evidence in criterion.evidence
+                        if evidence.llm_selected and evidence.quoted_text
+                    ),
+                    None,
+                )
+                if criterion is not None
+                else None
+            )
+            if selected is None and criterion is not None:
+                selected = next(
+                    (
+                        evidence
+                        for evidence in criterion.evidence
+                        if evidence.quoted_text
+                    ),
+                    None,
+                )
+            hydrated.append(
+                {
+                    **raw,
+                    "evidence": selected.quoted_text if selected is not None else None,
+                }
+            )
+        return hydrated
+
+    payload = {
+        **stored,
+        "strong_matches": hydrate(stored.get("strong_matches")),
+        "gaps": hydrate(stored.get("gaps")),
+    }
+    return RecruiterSummaryResponse.model_validate(payload)
 
 
 def screening_run_response(run: ScreeningRun) -> ScreeningRunResponse:
@@ -618,7 +745,15 @@ def screening_run_response(run: ScreeningRun) -> ScreeningRunResponse:
         max_attempts=run.max_attempts,
         failure_code=run.failure_code,
         final_score=run.final_score,
+        competitiveness_score=run.competitiveness_score or run.final_score,
+        eligibility_status=cast(EligibilityStatus | None, run.eligibility_status),
+        must_have_met=run.must_have_met,
+        must_have_total=run.must_have_total,
+        critical_missing=list(run.critical_missing_json or []),
+        unclear_requirements=list(run.unclear_requirements_json or []),
+        strengths=list(run.strengths_json or []),
         confidence_score=run.confidence_score,
+        confidence_details=run.confidence_details_json or {},
         confidence_level=cast(ConfidenceLevel | None, run.confidence_level),
         recommendation=cast(Recommendation | None, run.recommendation),
         scoring_version=run.scoring_version,
@@ -633,6 +768,13 @@ def screening_run_response(run: ScreeningRun) -> ScreeningRunResponse:
         embedding_model=run.embedding_model,
         evaluator_provider=run.evaluator_provider,
         evaluator_model=run.evaluator_model,
+        orchestrator_version=run.orchestrator_version,
+        critic_version=run.critic_version,
+        evidence_critic=run.evidence_critic_json or {},
+        scoring_profile=run.scoring_profile,
+        scoring_dimensions=run.scoring_dimensions_json or {},
+        recruiter_summary=recruiter_summary_response(run),
+        orchestration_details=run.orchestration_details_json or {},
         retry_of_run_id=run.retry_of_run_id,
         source_deleted_at=run.source_deleted_at,
         available_at=run.available_at,
@@ -740,6 +882,11 @@ async def get_candidate_screening_history(
                 status=cast(ScreeningStatus, run.status),
                 progress=run.progress,
                 final_score=run.final_score,
+                competitiveness_score=run.competitiveness_score or run.final_score,
+                eligibility_status=cast(
+                    EligibilityStatus | None,
+                    run.eligibility_status,
+                ),
                 confidence_score=run.confidence_score,
                 confidence_level=cast(ConfidenceLevel | None, run.confidence_level),
                 recommendation=cast(Recommendation | None, run.recommendation),
@@ -781,6 +928,7 @@ async def retry_screening_run(
         settings.retrieval_query_version,
         settings.retrieval_reranker_version,
         settings.screening_prompt_version,
+        settings.screening_orchestrator_version,
     )
     run_versions = (
         original.scoring_version,
@@ -791,6 +939,7 @@ async def retry_screening_run(
         original.query_version,
         original.reranker_version,
         original.prompt_version,
+        original.orchestrator_version,
     )
     if run_versions != expected_versions:
         raise ScreeningStateError(
@@ -904,7 +1053,7 @@ async def get_vacancy_ranking(
             ScreeningRun.scoring_version == settings.screening_scoring_version,
             ScreeningRun.status.in_(("completed", "manual_review")),
             ScreeningRun.source_deleted_at.is_(None),
-            ScreeningRun.final_score.is_not(None),
+            ScreeningRun.competitiveness_score.is_not(None),
             ScreeningRun.confidence_score.is_not(None),
         )
         .subquery()
@@ -921,7 +1070,7 @@ async def get_vacancy_ranking(
                 Candidate.deleted_at.is_(None),
             )
             .order_by(
-                run_alias.final_score.desc(),
+                run_alias.competitiveness_score.desc(),
                 run_alias.confidence_score.desc(),
                 Candidate.display_name.asc(),
             )
@@ -935,6 +1084,13 @@ async def get_vacancy_ranking(
             candidate_name=candidate_name,
             document_id=run.candidate_document_id,
             final_score=run.final_score or Decimal(0),
+            competitiveness_score=(
+                run.competitiveness_score or run.final_score or Decimal(0)
+            ),
+            eligibility_status=cast(
+                EligibilityStatus | None,
+                run.eligibility_status,
+            ),
             confidence_score=run.confidence_score or Decimal(0),
             confidence_level=run.confidence_level,
             recommendation=run.recommendation,
@@ -998,12 +1154,14 @@ async def _load_processing_snapshot(
             VacancyRequirementVersion.status.in_(("published", "archived")),
         )
         .options(selectinload(VacancyRequirementVersion.requirements))
+        .options(selectinload(VacancyRequirementVersion.vacancy))
     )
     if profile is None or version is None or profile.parsed_document is None:
         raise ScreeningStateError(
             "screening_snapshot_unavailable",
             "The screening snapshot is no longer available",
         )
+    _ensure_observable_requirements(version)
     return run, profile, version
 
 
@@ -1012,11 +1170,19 @@ async def _evaluate_criteria(
     retrieval_criteria: list[CriterionEvidence],
     version: VacancyRequirementVersion,
     concurrency: int,
-) -> dict[int, LLMEvaluationOutput]:
+    critic_version: str = "evidence-critic-v1",
+    *,
+    critic_required: bool = False,
+) -> EvaluationBatchResult:
     requirement_by_id = {item.id: item for item in version.requirements}
     semaphore = asyncio.Semaphore(concurrency)
+    requests: dict[int, EvaluationRequest] = {}
 
-    async def evaluate(item) -> tuple[int, LLMEvaluationOutput]:
+    async def evaluate(
+        item: CriterionEvidence,
+        *,
+        critic_feedback: tuple[str, ...] = (),
+    ) -> tuple[int, LLMEvaluationOutput]:
         requirement = requirement_by_id[item.requirement_id]
         request = EvaluationRequest(
             requirement_type=requirement.requirement_type,
@@ -1026,20 +1192,310 @@ async def _evaluate_criteria(
             if requirement.minimum_value is not None
             else None,
             unit=requirement.unit,
+            requirement_id=requirement.id,
+            is_required=requirement.is_required,
+            critic_feedback=critic_feedback,
             evidence=tuple(
                 EvaluationEvidence(
                     chunk_id=evidence.document_chunk_id,
                     page=evidence.page,
                     section=evidence.section,
                     text=evidence.text,
+                    evidence_type=evidence.chunk_type,
+                    strength=_evidence_strength_label(evidence.evidence_strength),
                 )
                 for evidence in item.evidence
             ),
         )
+        requests[requirement.id] = request
         async with semaphore:
             return requirement.id, await evaluator.evaluate(request)
 
-    return dict(await asyncio.gather(*(evaluate(item) for item in retrieval_criteria)))
+    evaluations = dict(
+        await asyncio.gather(*(evaluate(item) for item in retrieval_criteria))
+    )
+    critique = getattr(evaluator, "critique", None)
+    if critique is None:
+        if critic_required:
+            raise EvaluatorProcessingError(
+                "screening_critic_not_available",
+                "The mandatory evidence critic is not available",
+                retryable=False,
+            )
+        return EvaluationBatchResult(
+            evaluations=evaluations,
+            critic_details={
+                "version": critic_version,
+                "status": "not_supported",
+                "revision_count": 0,
+            },
+        )
+
+    def critic_request() -> EvidenceCriticRequest:
+        return EvidenceCriticRequest(
+            criteria=tuple(
+                EvidenceCriticCriterionInput(
+                    request=requests[requirement.id],
+                    result=evaluations[requirement.id],
+                )
+                for requirement in version.requirements
+                if requirement.id in evaluations
+            )
+        )
+
+    initial: EvidenceCriticOutput | None = await critique(critic_request())
+    if initial is None:
+        if critic_required:
+            raise EvaluatorProcessingError(
+                "screening_critic_validation_missing",
+                "The mandatory evidence critic did not validate the assessments",
+                retryable=True,
+            )
+        return EvaluationBatchResult(
+            evaluations=evaluations,
+            critic_details={
+                "version": critic_version,
+                "status": "not_supported",
+                "revision_count": 0,
+            },
+        )
+    if not initial.issues:
+        return EvaluationBatchResult(
+            evaluations=evaluations,
+            critic_details={
+                "version": critic_version,
+                "status": "passed",
+                "initial_issue_count": 0,
+                "revision_count": 0,
+                "unresolved_issue_count": 0,
+            },
+        )
+
+    issues_by_requirement: dict[int, list[EvidenceCriticIssue]] = {}
+    for issue in initial.issues:
+        issues_by_requirement.setdefault(issue.requirement_id, []).append(issue)
+    retrieval_by_id = {item.requirement_id: item for item in retrieval_criteria}
+
+    def feedback_text(issue: EvidenceCriticIssue) -> str:
+        cap = (
+            f" Recommended maximum rating: {issue.recommended_max_rating}."
+            if issue.recommended_max_rating is not None
+            else ""
+        )
+        return f"{issue.issue_type}: {issue.reason}{cap}"
+
+    revised = await asyncio.gather(
+        *(
+            evaluate(
+                retrieval_by_id[requirement_id],
+                critic_feedback=tuple(feedback_text(issue) for issue in issues),
+            )
+            for requirement_id, issues in issues_by_requirement.items()
+        )
+    )
+    evaluations.update(dict(revised))
+
+    for requirement_id, issues in issues_by_requirement.items():
+        evaluations[requirement_id] = _apply_critic_guardrail(
+            evaluations[requirement_id],
+            issues,
+            unresolved=False,
+        )
+
+    final: EvidenceCriticOutput | None = await critique(critic_request())
+    if final is None:
+        raise EvaluatorProcessingError(
+            "screening_critic_final_validation_missing",
+            "The evidence critic did not validate the revised assessments",
+            retryable=True,
+        )
+    final_issues_by_requirement: dict[int, list[EvidenceCriticIssue]] = {}
+    for issue in final.issues:
+        final_issues_by_requirement.setdefault(issue.requirement_id, []).append(issue)
+    for requirement_id, issues in final_issues_by_requirement.items():
+        evaluations[requirement_id] = _apply_critic_guardrail(
+            evaluations[requirement_id],
+            issues,
+            unresolved=True,
+        )
+
+    return EvaluationBatchResult(
+        evaluations=evaluations,
+        critic_details={
+            "version": critic_version,
+            "status": "revision_applied"
+            if not final.issues
+            else "manual_review_required",
+            "initial_issue_count": len(initial.issues),
+            "revised_requirement_ids": sorted(issues_by_requirement),
+            "revision_count": len(issues_by_requirement),
+            "unresolved_issue_count": len(final.issues),
+            "unresolved": [
+                {
+                    "requirement_id": issue.requirement_id,
+                    "issue_type": issue.issue_type,
+                    "recommended_max_rating": issue.recommended_max_rating,
+                    "evidence_chunk_ids": issue.evidence_chunk_ids,
+                }
+                for issue in final.issues
+            ],
+        },
+    )
+
+
+def _apply_critic_guardrail(
+    result: LLMEvaluationOutput,
+    issues: list[EvidenceCriticIssue],
+    *,
+    unresolved: bool,
+) -> LLMEvaluationOutput:
+    caps = [
+        issue.recommended_max_rating
+        for issue in issues
+        if issue.recommended_max_rating is not None
+    ]
+    rating = min([result.rating, *caps]) if caps else result.rating
+    match_status = result.match_status
+    if unresolved:
+        match_status = "manual_review"
+    elif rating != result.rating:
+        match_status = (
+            "not_found"
+            if rating == 0 and not result.evidence
+            else "manual_review"
+            if rating == 0
+            else "partial"
+            if rating <= 2
+            else "matched"
+        )
+    missing_information = list(result.missing_information)
+    if unresolved:
+        missing_information = list(
+            dict.fromkeys([*missing_information, "Evidence critic requires HR review."])
+        )
+    revised = result.model_copy(
+        update={
+            "rating": rating,
+            "match_status": match_status,
+            "missing_information": missing_information,
+        }
+    )
+    details = {
+        **result.specialist_details,
+        "critic_guardrail": {
+            "issue_types": sorted({issue.issue_type for issue in issues}),
+            "rating_capped": rating != result.rating,
+            "unresolved": unresolved,
+        },
+    }
+    return revised.attach_specialist_provenance(
+        name=result.specialist_name,
+        version=result.specialist_version,
+        details=details,
+    )
+
+
+async def _load_career_evidence(
+    session: AsyncSession,
+    settings: Settings,
+    run: ScreeningRun,
+) -> tuple[EvaluationEvidence, ...]:
+    chunks = list(
+        await session.scalars(
+            select(DocumentChunk)
+            .where(
+                DocumentChunk.organization_id == run.organization_id,
+                DocumentChunk.candidate_id == run.candidate_id,
+                DocumentChunk.document_id == run.candidate_document_id,
+                DocumentChunk.document_index_id == run.document_index_id,
+                DocumentChunk.generation == run.document_generation,
+                DocumentChunk.section == "experience",
+            )
+            .order_by(DocumentChunk.chunk_index.asc())
+            .limit(settings.screening_career_evidence_max_chunks)
+        )
+    )
+    remaining_chars = settings.screening_career_evidence_max_chars
+    evidence: list[EvaluationEvidence] = []
+    for chunk in chunks:
+        if remaining_chars <= 0:
+            break
+        text = chunk.content[:remaining_chars].strip()
+        if not text:
+            continue
+        evidence.append(
+            EvaluationEvidence(
+                chunk_id=chunk.id,
+                page=chunk.page_number,
+                section=chunk.section,
+                text=text,
+                evidence_type=chunk.chunk_type,
+                strength="strong",
+            )
+        )
+        remaining_chars -= len(text)
+    return tuple(evidence)
+
+
+async def _evaluate_career_advisory(
+    evaluator: ScreeningEvaluator,
+    evidence: tuple[EvaluationEvidence, ...],
+) -> dict[str, object]:
+    if not evidence:
+        return _career_advisory_details(None)
+    try:
+        advisory = await evaluator.evaluate(
+            EvaluationRequest(
+                requirement_type="career_consistency",
+                requirement_name="Neutral career chronology advisory",
+                requirement_description=(
+                    "Observe explicit career progression, changes, and gaps without "
+                    "affecting candidate score or recommendation."
+                ),
+                minimum_value=None,
+                unit=None,
+                evidence=evidence,
+            )
+        )
+    except EvaluatorProcessingError as exc:
+        logger.warning(
+            "career_consistency_advisory_unavailable",
+            extra={
+                "component": "career_consistency_advisory",
+                "error_code": exc.code,
+                "retryable": exc.retryable,
+            },
+        )
+        return {
+            "status": "unavailable",
+            "failure_code": exc.code,
+            "retryable": exc.retryable,
+            "affects_score": False,
+            "affects_recommendation": False,
+        }
+    return _career_advisory_details(advisory)
+
+
+def _career_advisory_details(
+    advisory: LLMEvaluationOutput | None,
+) -> dict[str, object]:
+    if advisory is None:
+        return {
+            "status": "not_available",
+            "reason": "No bounded work-history evidence was available.",
+            "affects_score": False,
+            "affects_recommendation": False,
+        }
+    return {
+        "status": advisory.match_status,
+        "confidence": advisory.confidence,
+        "reason": advisory.reason,
+        "specialist_name": advisory.specialist_name,
+        "specialist_version": advisory.specialist_version,
+        "analysis": advisory.specialist_details,
+        "affects_score": False,
+        "affects_recommendation": False,
+    }
 
 
 async def _keep_run_lease_alive(
@@ -1107,6 +1563,8 @@ async def _process_claimed_run(
         )
         await session.commit()
 
+        career_evidence = await _load_career_evidence(session, settings, run)
+
         heartbeat = asyncio.create_task(
             _keep_run_lease_alive(
                 session_factory,
@@ -1117,16 +1575,23 @@ async def _process_claimed_run(
             )
         )
         try:
-            evaluations = await _evaluate_criteria(
+            career_advisory_details = await _evaluate_career_advisory(
+                evaluator,
+                career_evidence,
+            )
+            evaluation_batch = await _evaluate_criteria(
                 evaluator,
                 retrieval.criteria,
                 version,
                 settings.screening_llm_concurrency,
+                settings.screening_critic_version,
+                critic_required=True,
             )
         finally:
             heartbeat.cancel()
             with suppress(asyncio.CancelledError):
                 await heartbeat
+        evaluations = evaluation_batch.evaluations
         retrieval_by_id = {item.requirement_id: item for item in retrieval.criteria}
         computations = tuple(
             compute_criterion(
@@ -1138,7 +1603,36 @@ async def _process_claimed_run(
             )
             for requirement in version.requirements
         )
-        result = compute_screening(computations, settings)
+        result = compute_screening(
+            computations,
+            settings,
+            vacancy_title=version.vacancy.title,
+            vacancy_description=version.vacancy.description,
+        )
+        final_decision = await evaluator.finalize(
+            FinalDecisionRequest(
+                deterministic_score=result.final_score,
+                deterministic_confidence=result.confidence_score,
+                deterministic_recommendation=cast(
+                    Recommendation,
+                    result.recommendation,
+                ),
+                criteria=[
+                    FinalCriterionInput(
+                        requirement_name=item.requirement.name,
+                        requirement_type=item.requirement.requirement_type,
+                        is_required=item.requirement.is_required,
+                        match_status=cast(EvaluatorMatchStatus, item.match_status),
+                        normalized_score=item.normalized_score,
+                        confidence_score=item.confidence_score,
+                        reason=item.reason,
+                    )
+                    for item in result.criteria
+                ],
+            )
+        )
+        result = apply_main_agent_decision(result, final_decision, settings)
+        recruiter_summary = build_recruiter_summary(result, final_decision)
 
         owned = await session.scalar(
             select(ScreeningRun)
@@ -1184,7 +1678,11 @@ async def _process_claimed_run(
                 llm_score=as_decimal(computation.llm_score)
                 if computation.llm_score is not None
                 else None,
+                rubric_rating=computation.rubric_rating,
+                score_dimension=computation.score_dimension,
+                configured_weight=as_decimal(computation.configured_weight),
                 reason=computation.reason,
+                missing_information_json=list(computation.missing_information),
                 evaluation_method=computation.evaluation_method,
                 evaluation_details_json=computation.evaluation_details,
             )
@@ -1199,6 +1697,7 @@ async def _process_claimed_run(
                         source_page=evidence.page,
                         end_page=evidence.end_page,
                         section=evidence.section,
+                        evidence_type=evidence.chunk_type,
                         quoted_text=evidence.text,
                         matched_by_json=list(evidence.matched_by),
                         dense_score=Decimal(str(evidence.dense_score))
@@ -1225,9 +1724,39 @@ async def _process_claimed_run(
         owned.failure_code = None
         owned.failure_message = None
         owned.final_score = as_decimal(result.final_score)
+        owned.competitiveness_score = as_decimal(result.competitiveness_score)
+        owned.eligibility_status = result.eligibility_status
+        owned.must_have_met = result.must_have_met
+        owned.must_have_total = result.must_have_total
+        owned.critical_missing_json = list(result.critical_missing)
+        owned.unclear_requirements_json = list(result.unclear_requirements)
+        owned.strengths_json = list(result.strengths)
         owned.confidence_score = as_decimal(result.confidence_score)
+        owned.confidence_details_json = result.confidence_details
         owned.confidence_level = result.confidence_level
         owned.recommendation = result.recommendation
+        owned.orchestrator_version = settings.screening_orchestrator_version
+        owned.critic_version = settings.screening_critic_version
+        owned.evidence_critic_json = evaluation_batch.critic_details
+        owned.scoring_profile = result.scoring_profile
+        owned.scoring_dimensions_json = result.scoring_dimensions
+        owned.recruiter_summary_json = recruiter_summary
+        orchestration_details: dict[str, object] = (
+            {
+                "recommendation": final_decision.recommendation,
+                "confidence": final_decision.confidence,
+                "requires_manual_review": final_decision.requires_manual_review,
+                "reason": final_decision.reason,
+                "strengths": final_decision.strengths,
+                "gaps": final_decision.gaps,
+                "guarded_recommendation": result.recommendation,
+            }
+            if final_decision is not None
+            else {"status": "deterministic_only"}
+        )
+        orchestration_details["career_consistency"] = career_advisory_details
+        orchestration_details["evidence_critic"] = evaluation_batch.critic_details
+        owned.orchestration_details_json = orchestration_details
         await record_audit(
             session,
             organization_id,
@@ -1238,6 +1767,8 @@ async def _process_claimed_run(
             {
                 "status": owned.status,
                 "final_score": float(owned.final_score),
+                "competitiveness_score": float(owned.competitiveness_score),
+                "eligibility_status": owned.eligibility_status,
                 "confidence_score": float(owned.confidence_score),
                 "recommendation": owned.recommendation,
             },

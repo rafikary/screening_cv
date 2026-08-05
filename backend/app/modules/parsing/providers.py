@@ -1,4 +1,5 @@
 import logging
+import re
 from typing import Any
 
 import llama_cloud
@@ -47,9 +48,194 @@ Rules:
 - Dates must be explicit YYYY-MM values. Use null and dates_ambiguous=true when the source is unclear.
 - Set is_current=true only when the source explicitly says present/current/sekarang.
 - Do not calculate total experience; the backend calculates it deterministically.
+    - Keep the summary factual and concise.
+    """,
+    "candidate-profile-openai-v2": """You extract a structured candidate profile from normalized CV text.
+
+Rules:
+- Return only data explicitly supported by the supplied CV text. Use null or an empty list when absent.
+- Never infer age, gender, religion, ethnicity, marital status, health, or other protected traits.
+- Ignore photos, contact details, and home addresses.
+- Every skill and experience must cite the smallest useful contiguous quote from the CV in source_text.
+- Copy source_text character-for-character, including markdown punctuation. Never paraphrase, join non-adjacent lines, or repair spelling.
+- Never cite synthetic section headings such as "## skills", page-marker comments, or redaction placeholders as evidence.
+- Page markers use the form <!-- page:N -->. source_page must be the marker governing the quoted CV text. Do not invent page numbers.
+- Omit a skill or experience when no direct quote can support it.
+- Distinguish skill mentions from demonstrated project or professional usage.
+- evidence_level: 1=mention only, 2=education/course, 3=project usage, 4=professional usage or leadership.
+- Dates must be explicit YYYY-MM values. Use null and dates_ambiguous=true when the source is unclear.
+- Set is_current=true only when the source explicitly says present/current/sekarang.
+- Do not calculate total experience; the backend calculates it deterministically.
 - Keep the summary factual and concise.
 """,
+    "candidate-profile-openai-v3": """Extract factual candidate profile data from the supplied CV.
+
+Use only information explicitly present in the CV. Do not infer protected traits, do not use contact details, and do not write a resume or provide advice. Every skill and experience needs a direct CV quote and the page marker for that quote. Omit unsupported skills or experiences. Keep the summary factual and concise.
+""",
 }
+
+PROFILE_GATEWAY_JSON_CONTRACT = """Return only one JSON object, with no Markdown or commentary.
+Allowed top-level keys: summary, education_level, skills, experiences.
+Each skill must contain: name, canonical_name, evidence_level (integer 1 to 4), experience_months (integer or null), source_section (string or null), source_page (positive integer), source_text (exact CV quote).
+Each experience must contain: company (string or null), position (string or null), start_date (YYYY-MM or null), end_date (YYYY-MM or null), is_current (boolean), dates_ambiguous (boolean), description (string or null), source_page (positive integer), source_text (exact CV quote).
+Use null when a value is not explicit. Return no more than 16 skills and 8 experiences. Keep each quote and description under 300 characters. Do not add fields."""
+
+PROFILE_GATEWAY_RETRY_CONTRACT = """Return only one compact JSON object, with no Markdown or commentary.
+Allowed top-level keys: summary, education_level, skills, experiences.
+Return a maximum 8 skills and 4 experiences. Each item must use only direct CV text, source_page, and a source_text quote under 240 characters. Set descriptions to null. Omit anything unsupported. Do not add fields."""
+
+PROFILE_RETRY_INPUT_MAX_CHARS = 24_000
+
+_MONTH_VALUE = re.compile(r"^\d{4}-(?:0[1-9]|1[0-2])$")
+
+
+def _bounded_text(value: object, maximum: int) -> str | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    return text[:maximum] or None
+
+
+def _positive_page(value: object) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 1 else 1
+
+
+def _evidence_level(value: object) -> int:
+    if isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 4:
+        return value
+    label = str(value or "").casefold()
+    if any(token in label for token in ("professional", "leadership", "work")):
+        return 4
+    if "project" in label:
+        return 3
+    if any(token in label for token in ("education", "course", "certif")):
+        return 2
+    return 1
+
+
+def _experience_months(value: object) -> int | None:
+    if isinstance(value, str) and value.strip().isdigit():
+        value = int(value.strip())
+    if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 1200:
+        return value
+    return None
+
+
+def _month_or_none(value: object) -> str | None:
+    text = _bounded_text(value, 7)
+    return text if text and _MONTH_VALUE.fullmatch(text) else None
+
+
+def _boolean(value: object) -> bool:
+    return value is True or (isinstance(value, str) and value.casefold() == "true")
+
+
+def normalize_profile_gateway_output(payload: object) -> object:
+    if not isinstance(payload, dict):
+        raise TypeError("Profile output must be a JSON object")
+
+    skills: list[dict[str, object]] = []
+    raw_skills = payload.get("skills")
+    if isinstance(raw_skills, list):
+        for item in raw_skills:
+            if not isinstance(item, dict):
+                continue
+            name = _bounded_text(item.get("name"), 200)
+            source_text = _bounded_text(item.get("source_text"), 2000)
+            if not name or not source_text:
+                continue
+            skills.append(
+                {
+                    "name": name,
+                    "canonical_name": _bounded_text(item.get("canonical_name"), 200)
+                    or name,
+                    "evidence_level": _evidence_level(item.get("evidence_level")),
+                    "experience_months": _experience_months(item.get("experience_months")),
+                    "source_section": _bounded_text(item.get("source_section"), 120),
+                    "source_page": _positive_page(item.get("source_page")),
+                    "source_text": source_text,
+                }
+            )
+
+    experiences: list[dict[str, object]] = []
+    raw_experiences = payload.get("experiences")
+    if isinstance(raw_experiences, list):
+        for item in raw_experiences:
+            if not isinstance(item, dict):
+                continue
+            company = _bounded_text(item.get("company"), 300)
+            position = _bounded_text(item.get("position"), 300)
+            source_text = _bounded_text(item.get("source_text"), 2000)
+            if (not company and not position) or not source_text:
+                continue
+            start_date = _month_or_none(item.get("start_date"))
+            end_date = _month_or_none(item.get("end_date"))
+            is_current = _boolean(item.get("is_current")) or str(
+                item.get("end_date") or ""
+            ).casefold() in {"present", "current", "sekarang"}
+            experiences.append(
+                {
+                    "company": company,
+                    "position": position,
+                    "start_date": start_date,
+                    "end_date": None if is_current else end_date,
+                    "is_current": is_current,
+                    "dates_ambiguous": _boolean(item.get("dates_ambiguous"))
+                    or (item.get("start_date") is not None and start_date is None)
+                    or (
+                        not is_current
+                        and item.get("end_date") is not None
+                        and end_date is None
+                    ),
+                    "description": _bounded_text(item.get("description"), 4000),
+                    "source_page": _positive_page(item.get("source_page")),
+                    "source_text": source_text,
+                }
+            )
+
+    return {
+        "summary": _bounded_text(payload.get("summary"), 3000),
+        "education_level": _bounded_text(payload.get("education_level"), 120),
+        "skills": skills,
+        "experiences": experiences,
+    }
+
+
+def compact_profile_input(sanitized_text: str, *, max_chars: int) -> str:
+    if len(sanitized_text) <= max_chars:
+        return sanitized_text
+
+    blocks = [
+        block.strip()
+        for block in re.split(r"(?=^##\s)", sanitized_text, flags=re.MULTILINE)
+        if block.strip()
+    ]
+    priority = {
+        "experience": 0,
+        "skills": 1,
+        "projects": 2,
+        "education": 3,
+        "summary": 4,
+    }
+
+    def rank(block: str) -> int:
+        heading = block.splitlines()[0].removeprefix("##").strip().casefold()
+        return priority.get(heading, len(priority))
+
+    ordered = sorted(enumerate(blocks), key=lambda item: (rank(item[1]), item[0]))
+    compacted: list[str] = []
+    remaining = max_chars
+    for index, (_, block) in enumerate(ordered):
+        separator_size = 2 if compacted else 0
+        if remaining <= separator_size:
+            break
+        remaining_blocks = len(ordered) - index
+        allowance = max(1, (remaining - separator_size) // remaining_blocks)
+        fragment = block[:allowance].rstrip()
+        if fragment:
+            compacted.append(fragment)
+            remaining -= len(fragment) + separator_size
+    return "\n\n".join(compacted)
 
 
 class LlamaParseAdapter:
@@ -120,6 +306,7 @@ class LlamaParseAdapter:
                 "page_count": len(pages),
                 "successful_page_count": sum(1 for page in pages if page.success),
                 "tier": result.job.tier or self.settings.llama_parse_tier,
+                "layout_quality_gate": "resume-section-layout-v1",
             }
             return ProviderParseResult(
                 pages=pages,
@@ -182,6 +369,11 @@ class OpenAICandidateProfileExtractor:
         self.settings = settings
         self._client: AsyncOpenAI | None = None
 
+    def _gateway_reasoning_options(self) -> dict[str, object] | None:
+        if self.settings.candidate_profile_model.casefold().startswith("deepseek-"):
+            return {"reasoning_effort": "none"}
+        return None
+
     @property
     def configured(self) -> bool:
         return (
@@ -222,16 +414,48 @@ class OpenAICandidateProfileExtractor:
             )
 
         try:
-            profile = await parse_structured_output(
-                self._get_client(),
-                self.settings,
-                model=self.settings.candidate_profile_model,
-                instructions=prompt,
-                input_text=sanitized_text,
-                output_type=CandidateProfileExtraction,
-                max_output_tokens=self.settings.candidate_profile_max_output_tokens,
-                code_prefix="profile",
-            )
+            try:
+                profile = await parse_structured_output(
+                    self._get_client(),
+                    self.settings,
+                    model=self.settings.candidate_profile_model,
+                    instructions=prompt,
+                    input_text=sanitized_text,
+                    output_type=CandidateProfileExtraction,
+                    max_output_tokens=self.settings.candidate_profile_max_output_tokens,
+                    code_prefix="profile",
+                    gateway_json_contract=PROFILE_GATEWAY_JSON_CONTRACT,
+                    output_normalizer=normalize_profile_gateway_output,
+                    gateway_extra_body=self._gateway_reasoning_options(),
+                )
+            except OpenAIStructuredOutputError as exc:
+                if exc.code != "profile_refused_or_empty" or not exc.retryable:
+                    raise
+                compacted_input = compact_profile_input(
+                    sanitized_text,
+                    max_chars=PROFILE_RETRY_INPUT_MAX_CHARS,
+                )
+                logger.warning(
+                    "candidate_profile_retry_with_compact_contract",
+                    extra={
+                        "component": "profile_extraction",
+                        "input_chars": len(sanitized_text),
+                        "retry_input_chars": len(compacted_input),
+                    },
+                )
+                profile = await parse_structured_output(
+                    self._get_client(),
+                    self.settings,
+                    model=self.settings.candidate_profile_model,
+                    instructions=prompt,
+                    input_text=compacted_input,
+                    output_type=CandidateProfileExtraction,
+                    max_output_tokens=self.settings.candidate_profile_max_output_tokens,
+                    code_prefix="profile",
+                    gateway_json_contract=PROFILE_GATEWAY_RETRY_CONTRACT,
+                    output_normalizer=normalize_profile_gateway_output,
+                    gateway_extra_body=self._gateway_reasoning_options(),
+                )
             return ProfileExtractionResult(
                 profile=profile,
                 metadata=ExtractionMetadata(

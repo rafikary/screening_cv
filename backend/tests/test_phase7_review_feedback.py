@@ -45,6 +45,7 @@ from app.modules.screening.schemas import (
     ScreeningRankingItem,
     ScreeningRankingResponse,
 )
+from app.modules.screening.service import recruiter_summary_response
 
 
 def _run(*, status: str = "completed", organization_id: int = 2) -> ScreeningRun:
@@ -69,7 +70,15 @@ def _run(*, status: str = "completed", organization_id: int = 2) -> ScreeningRun
         available_at=now,
         completed_at=now,
         final_score=Decimal(84),
+        competitiveness_score=Decimal(84),
+        eligibility_status="eligible",
+        must_have_met=1,
+        must_have_total=1,
+        critical_missing_json=[],
+        unclear_requirements_json=[],
+        strengths_json=["FastAPI"],
         confidence_score=Decimal(76),
+        confidence_details_json={"factors": {"evidence_coverage": 100}},
         confidence_level="high",
         recommendation="good_match",
         scoring_version="screening-score-v1",
@@ -84,6 +93,8 @@ def _run(*, status: str = "completed", organization_id: int = 2) -> ScreeningRun
         embedding_model="nemotron",
         evaluator_provider="openai",
         evaluator_model="gpt-5.6-terra",
+        scoring_profile="software_engineering",
+        scoring_dimensions_json={"effective_weights": {"skills": 100}},
         created_at=now,
         updated_at=now,
     )
@@ -108,7 +119,11 @@ def _criterion(run: ScreeningRun) -> ScreeningCriterionResult:
         rule_score=Decimal(100),
         semantic_score=Decimal(85),
         llm_score=Decimal(90),
+        rubric_rating=4,
+        score_dimension="skills",
+        configured_weight=Decimal(20),
         reason="Grounded professional evidence.",
+        missing_information_json=[],
         evaluation_method="rule+semantic+llm",
         evaluation_details_json={},
         created_at=now,
@@ -146,6 +161,38 @@ def _actor(organization_id: int = 2) -> User:
         role="reviewer",
         is_active=True,
     )
+
+
+def test_recruiter_summary_hydrates_canonical_evidence_and_respects_redaction() -> None:
+    run = _run()
+    criterion = _criterion(run)
+    run.recruiter_summary_json = {
+        "schema_version": "recruiter-summary-v1",
+        "candidate_summary": {
+            "final_score": 84,
+            "competitiveness_score": 84,
+            "eligibility": "eligible",
+            "recommendation": "good_match",
+            "confidence": 76,
+        },
+        "category_scores": {"skills": 90},
+        "strong_matches": [
+            {"requirement_id": 30, "requirement": "FastAPI"}
+        ],
+        "gaps": [],
+        "unknowns": [],
+        "interview_questions": [],
+        "decision_explanation": "Grounded professional evidence.",
+    }
+
+    summary = recruiter_summary_response(run)
+    assert summary is not None
+    assert summary.strong_matches[0].evidence == criterion.evidence[0].quoted_text
+
+    criterion.evidence[0].quoted_text = None
+    summary = recruiter_summary_response(run)
+    assert summary is not None
+    assert summary.strong_matches[0].evidence is None
 
 
 class MutationSession:
@@ -416,6 +463,8 @@ async def test_ranking_feedback_uses_current_compatible_rank(
                 candidate_name="Candidate A",
                 document_id=run.candidate_document_id,
                 final_score=Decimal(84),
+                competitiveness_score=Decimal(84),
+                eligibility_status="eligible",
                 confidence_score=Decimal(76),
                 confidence_level="high",
                 recommendation="good_match",
@@ -490,6 +539,8 @@ async def test_review_board_combines_candidate_criteria_decision_and_feedback(
                 candidate_name="Candidate A",
                 document_id=run.candidate_document_id,
                 final_score=Decimal(84),
+                competitiveness_score=Decimal(84),
+                eligibility_status="eligible",
                 confidence_score=Decimal(76),
                 confidence_level="high",
                 recommendation="good_match",
@@ -654,6 +705,13 @@ async def test_evaluation_export_excludes_identity_and_raw_evidence(
                 candidate_name="Candidate A",
                 document_id=run.candidate_document_id,
                 final_score=Decimal(84),
+                competitiveness_score=Decimal(84),
+                eligibility_status="eligible",
+                must_have_met=1,
+                must_have_total=1,
+                critical_missing=[],
+                unclear_requirements=[],
+                strengths=["FastAPI"],
                 confidence_score=Decimal(76),
                 confidence_level="high",
                 ai_recommendation="good_match",
@@ -674,6 +732,8 @@ async def test_evaluation_export_excludes_identity_and_raw_evidence(
                         match_status="matched",
                         normalized_score=Decimal(90),
                         confidence_score=Decimal(88),
+                        score_dimension="skills",
+                        configured_weight=Decimal(20),
                         evidence_count=1,
                     )
                 ],

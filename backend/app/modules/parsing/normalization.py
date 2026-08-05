@@ -18,6 +18,8 @@ SECTION_ALIASES = {
         "summary",
         "profile",
         "professional summary",
+        "career summary",
+        "professional profile",
         "objective",
         "ringkasan",
         "profil",
@@ -27,6 +29,9 @@ SECTION_ALIASES = {
         "skills",
         "technical skills",
         "core competencies",
+        "skills and tools",
+        "technical expertise",
+        "technologies",
         "keahlian",
         "keterampilan",
         "kompetensi",
@@ -36,6 +41,8 @@ SECTION_ALIASES = {
         "work experience",
         "professional experience",
         "employment history",
+        "work history",
+        "professional background",
         "pengalaman",
         "pengalaman kerja",
         "riwayat pekerjaan",
@@ -50,12 +57,16 @@ SECTION_ALIASES = {
     "education": {
         "education",
         "academic background",
+        "academic qualifications",
         "pendidikan",
         "riwayat pendidikan",
     },
     "certifications": {
         "certifications",
         "certificates",
+        "credentials",
+        "licenses",
+        "licenses and certifications",
         "sertifikasi",
         "lisensi dan sertifikasi",
     },
@@ -64,6 +75,7 @@ SECTION_ALIASES = {
         "achievements",
         "awards",
         "accomplishments",
+        "professional highlights",
         "penghargaan",
         "prestasi",
     },
@@ -221,7 +233,9 @@ def extract_candidate_identity(parsed: NormalizedParse) -> CandidateIdentity:
 
 
 def _canonical_heading(line: str) -> tuple[str, str] | None:
-    cleaned = re.sub(r"^#{1,6}\s*", "", line).strip().rstrip(":").strip()
+    cleaned = re.sub(r"^\s*(?:#{1,6}\s*|[-*+]\s+)?", "", line).strip()
+    cleaned = re.sub(r"^(?:\*\*|__)(.*?)(?:\*\*|__)$", r"\1", cleaned)
+    cleaned = cleaned.rstrip(":").strip()
     normalized = re.sub(r"\s+", " ", cleaned.casefold())
     canonical = ALIAS_TO_SECTION.get(normalized)
     if canonical is None:
@@ -229,6 +243,34 @@ def _canonical_heading(line: str) -> tuple[str, str] | None:
     is_markdown_heading = line.lstrip().startswith("#")
     is_short_heading = len(cleaned) <= 80 and len(cleaned.split()) <= 5
     return (canonical, cleaned) if is_markdown_heading or is_short_heading else None
+
+
+def compound_section_heading_count(pages: list[ParsedPage]) -> int:
+    count = 0
+    for page in pages:
+        if not page.success:
+            continue
+        for raw_line in page.markdown.splitlines():
+            cleaned = MARKDOWN_PREFIX.sub("", raw_line).strip(" *#:_-")
+            if len(cleaned) > 100:
+                continue
+            heading_like = (
+                "|" in raw_line
+                or raw_line.lstrip().startswith("#")
+                or cleaned.isupper()
+                or (raw_line.strip().startswith("**") and raw_line.strip().endswith("**"))
+            )
+            if not heading_like:
+                continue
+            normalized = re.sub(r"\s+", " ", cleaned.casefold())
+            matched = {
+                section
+                for alias, section in ALIAS_TO_SECTION.items()
+                if re.search(rf"(?<!\w){re.escape(alias)}(?!\w)", normalized)
+            }
+            if len(matched) > 1:
+                count += 1
+    return count
 
 
 def detect_sections(pages: list[ParsedPage]) -> list[DetectedSection]:

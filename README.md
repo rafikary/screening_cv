@@ -2,7 +2,7 @@
 
 Aplikasi web untuk membantu HR membuat posisi pekerjaan, mengunggah CV, dan melakukan screening kandidat berbasis evidence. Frontend menggunakan Vue 3 + Vite, backend menggunakan FastAPI modular monolith.
 
-Phase 0 menyiapkan fondasi production path dengan PostgreSQL async melalui Supabase, Alembic, private Supabase Storage, typed settings, health checks, structured logging, dan test setup. Phase 1 menambahkan vacancy management terstruktur dan versioned. Phase 2 menambahkan candidate CRUD, private CV ingestion, document lifecycle, dan durable processing queue. Phase 3 menambahkan LlamaParse, normalisasi page-aware, structured CandidateProfile, quality scoring, dan manual review. Phase 4 menambahkan section-aware chunking, Chonkie, embedding Nemotron melalui OpenRouter, versioned Chroma indexing, dan re-index yang aman. Phase 5 menambahkan criterion-specific dense/keyword retrieval, result fusion, reranking, dan evidence contract yang terisolasi. Phase 6 menambahkan screening run durable, rule/semantic/LLM evaluation, weighted score, confidence terpisah, evidence history immutable, retry, dan ranking. Endpoint legacy berbasis JSON tetap dipertahankan sementara agar frontend yang ada tetap kompatibel.
+Phase 0 menyiapkan fondasi production path dengan PostgreSQL async melalui Supabase, Alembic, private Supabase Storage, typed settings, health checks, structured logging, dan test setup. Phase 1 menambahkan vacancy management terstruktur dan versioned. Phase 2 menambahkan candidate CRUD, private CV ingestion, document lifecycle, dan durable processing queue. Phase 3 menambahkan LlamaParse, normalisasi page-aware, structured CandidateProfile, quality scoring, dan manual review. Phase 4 menambahkan section-aware chunking, Chonkie, embedding Nemotron melalui OpenRouter, versioned Chroma indexing, dan re-index yang aman. Phase 5 menambahkan criterion-specific dense/keyword retrieval, result fusion, reranking, dan evidence contract yang terisolasi. Phase 6 menambahkan screening run durable, rule/semantic evaluation, Agno main orchestrator dan specialist agents, weighted score, confidence terpisah, evidence history immutable, retry, dan ranking. Endpoint legacy berbasis JSON tetap dipertahankan sementara agar frontend yang ada tetap kompatibel.
 
 ## Struktur
 
@@ -140,7 +140,7 @@ credential provider lain pada environment frontend.
 - PostgreSQL Supabase untuk menjalankan health database dan migration online.
 - `uv` direkomendasikan untuk setup backend berbasis lockfile.
 - Llama Cloud API key untuk worker parsing Phase 3.
-- OpenAI API key untuk structured CandidateProfile extraction dan evidence-grounded screening evaluator. Fallback lokal hanya tersedia pada endpoint vacancy/legacy.
+- OpenAI API key untuk structured CandidateProfile extraction dan model yang dijalankan oleh Agno screening agents. Fallback lokal hanya tersedia pada endpoint vacancy/legacy.
 - OpenRouter API key untuk embedding `nvidia/nemotron-3-embed-1b:free`.
 - Chroma Cloud tenant, database, dan API key untuk evidence indexing.
 
@@ -176,16 +176,25 @@ vacancy-documents
 processing-artifacts
 ```
 
-### Konfigurasi OpenAI
+### Konfigurasi OpenAI dan Agno
 
-Seluruh generative AI menggunakan official OpenAI Python SDK dengan Pydantic
-structured output. `OPENAI_API_MODE=auto` memakai Responses API untuk
+Candidate profile dan vacancy extraction menggunakan official OpenAI Python SDK
+dengan Pydantic structured output. Screening menggunakan Agno dengan main
+orchestrator serta Skill, Experience, Education, Achievement, Domain, dan
+Career Consistency Evaluator sebagai specialist tools. `OPENAI_API_MODE=auto`
+memakai Responses API untuk
 `api.openai.com` dan Chat Completions structured output untuk gateway
 OpenAI-compatible seperti Kagiro. Gunakan `responses` atau `chat_completions`
 untuk memaksa salah satu transport jika gateway membutuhkannya. Default model
 adalah `gpt-5.6-terra` dengan reasoning effort `low`; base URL, model, timeout,
 retry, dan output-token limit dapat diubah melalui variable `OPENAI_*` di
 `backend/.env`. `OPENAI_API_KEY` hanya boleh tersedia pada backend.
+
+Setiap hasil screening baru mencatat `SCREENING_EVALUATOR_PROVIDER=agno`,
+`SCREENING_ORCHESTRATOR_VERSION`, prompt version, model, specialist version,
+serta evidence chunk yang dipakai. Main agent boleh menurunkan recommendation
+atau meminta pemeriksaan manual, tetapi tidak dapat menaikkan recommendation
+melewati guardrail score deterministik. HR tetap membuat keputusan akhir.
 
 Candidate profile dan screening gagal secara eksplisit saat OpenAI tidak
 terkonfigurasi atau mengembalikan output yang tidak valid. Vacancy extraction
@@ -217,6 +226,27 @@ npm run dev
 ```
 
 Frontend berjalan di `http://localhost:5173` dan mem-proxy `/api` ke backend port 8000.
+
+### Alur Frontend Recruiter
+
+Frontend memakai satu alur produksi agar HR tidak perlu memahami service
+internal:
+
+1. Buat dan publish lowongan, secara manual atau melalui extraction AI.
+2. Upload satu CV tanpa mengisi nama, kontak, lokasi, atau posisi tujuan.
+3. Document worker mengekstrak identitas dan profil, membentuk chunk, membuat
+   embedding, lalu mengindeks evidence.
+4. Smart Mapping membandingkan kandidat dengan seluruh lowongan aktif.
+5. Screening worker menjalankan RAG, main Agno orchestrator, specialist Skill,
+   Experience, Education, Achievement, Domain, dan Career Consistency, lalu
+   Evidence Critic dan aggregator deterministik.
+6. HR membaca ringkasan recruiter, evidence per kriteria, provenance model,
+   keputusan, dan histori koreksi pada halaman kandidat yang sama.
+
+Specialist yang tidak memiliki requirement terkait ditampilkan sebagai
+`Tidak berlaku`, bukan dianggap gagal. Career Consistency hanya memberi catatan
+kronologi karier; jeda kerja tidak mengurangi score/recommendation dan agent
+tidak menilai culture fit. Nilai AI tidak menggantikan keputusan akhir HR.
 
 ## Phase 0 API
 
@@ -445,19 +475,87 @@ uv run python -m app.modules.screening.worker --once
 uv run python -m app.modules.screening.worker
 ```
 
-Rule, dense semantic score, dan evaluator GPT digabung memakai bobot
-konfigurasi. Criterion tanpa evidence selalu `not_found` dan bernilai nol,
+Screening worker menjalankan main Agno orchestrator. Untuk criterion `skill`,
+`experience`, `education`, `achievement`, atau `domain_knowledge`, orchestrator
+memanggil specialist terkait sebagai tool menggunakan evidence hasil retrieval
+yang dibatasi.
+Education Evaluator menilai pendidikan formal bersama sertifikasi, proyek,
+pelatihan, dan pengalaman profesional ekuivalen. Achievement Evaluator hanya
+mengakui dampak yang tertulis dan membedakan tanggung jawab umum dari dampak
+terukur. Domain Evaluator mengenali proses bisnis yang secara konsep setara
+dengan ERP meskipun CV tidak menyebut kata ERP. Career Consistency Evaluator
+dijalankan sekali sebagai advisory terpisah memakai bounded work-history
+evidence; gap selalu netral dan advisory secara eksplisit tidak memengaruhi
+score maupun recommendation. Requirement type yang specialist-nya belum
+tersedia diarahkan ke `manual_review` tanpa mengubah histori run lama.
+
+Setelah seluruh specialist penilaian selesai, `EvidenceCriticAgent` memeriksa
+kesesuaian score dan evidence, klaim yang tidak didukung, perhitungan durasi,
+relevansi atau penggunaan evidence berulang, perlakuan missing information, dan
+must-have yang terlewat. Temuan dikembalikan sekali ke specialist terkait untuk
+direvisi. Temuan yang tetap belum terselesaikan memaksa `manual_review`; critic
+tidak boleh memberi score baru atau menaikkan rating. Requirement culture fit,
+personality fit, dan cultural alignment ditolak. Gunakan perilaku yang dapat
+dibuktikan seperti ownership delivery atau komunikasi stakeholder, dan biarkan
+hasil `unknown` bila CV tidak memuat bukti.
+
+Smoke test keenam specialist dan Evidence Critic dengan evidence sintetis:
+
+```bash
+cd backend
+uv run python -m scripts.smoke_agno_screening
+```
+
+Rule, dense semantic score, dan evaluator GPT menghasilkan sub-score criterion.
+Final score tidak ditentukan oleh LLM: backend mengelompokkan criterion ke
+dimensi role dan menghitung `competitiveness_score` secara deterministik. Profil
+Fullstack memakai Skills 30%, Experience 30%, Architecture 15%, Achievement
+10%, Domain 10%, dan Education 5%; Project Manager dan ML Engineer memakai
+profil tersendiri. Bobot requirement hasil extraction hanya membagi bobot di
+dalam dimensi, sehingga model tidak dapat menjadikan pendidikan lebih dominan
+daripada pengalaman. `final_score` tetap menjadi alias kompatibilitas untuk
+`competitiveness_score`.
+
+Semua requirement bertipe `skill` bersifat opsional, termasuk pada lowongan
+lama yang sebelumnya tersimpan sebagai required. Skill dengan bukti di CV
+menjadi bonus pada `competitiveness_score`; skill yang tidak ditemukan tidak
+menurunkan score, confidence, eligibility, recruiter gaps, atau pertanyaan
+wawancara. Requirement non-skill seperti pengalaman minimum, lisensi,
+ketersediaan, atau lokasi tetap dapat ditandai sebagai must-have.
+
+Criterion tanpa evidence selalu `not_found` dan bernilai nol,
 meskipun structured profile menyebut skill tersebut. Positive/partial result
-wajib memiliki evidence. Confidence dihitung independen dari score menggunakan
-kualitas parse, ekstraksi, evidence, retrieval, kejelasan tanggal, dan evaluator.
+wajib memiliki evidence. Agent tidak menghasilkan angka 0-100 langsung. Setiap
+specialist memilih `rubric_rating` yang stabil (`0` tanpa bukti, `1` sangat
+lemah, `2` sebagian memenuhi, `3` memenuhi, `4` melebihi, `5` sangat kuat dan
+relevan), lalu backend memetakannya secara deterministik menjadi
+`0/25/50/75/90/100`. Setiap criterion mengekspos requirement, dimensi score,
+bobot konfigurasi dan efektif, rating, score, confidence, reason,
+`missing_information`, serta evidence dengan halaman,
+section, `evidence_type`, strength, dan kutipan CV. Confidence dihitung
+independen dari score memakai evidence coverage, evidence quality, date clarity,
+consistency, impact clarity, dan information completeness. Rincian keenam faktor
+tersedia pada `confidence_details`.
 Contradiction atau confidence yang terlalu rendah menghasilkan `manual_review`.
 Recommendation adalah bantuan AI, bukan keputusan HR dan tidak melakukan reject
 otomatis.
 
+Kelayakan minimum juga dipisahkan dari daya saing. Response menampilkan
+`eligibility_status`, jumlah `must_have_met`/`must_have_total`,
+`critical_missing`, dan `unclear_requirements`. Kandidat yang kuat dapat tetap
+memerlukan pemeriksaan administratif; status `not_eligible` bukan keputusan
+reject dan tidak menggantikan keputusan HR.
+
+Response run terminal juga menyediakan `recruiter_summary`: ringkasan kandidat,
+score per kategori, strong matches beserta evidence, gaps, unknowns, pertanyaan
+wawancara, dan penjelasan keputusan. Kutipan berasal dari canonical screening
+evidence sehingga otomatis menjadi `null` bila CV telah dihapus atau evidence
+direduksi.
+
 Smart mapping hanya dapat dimulai setelah CV berstatus `ready`. Pemanggilan
 ulang tidak membuat run duplikat untuk snapshot dokumen, requirement version,
 dan scoring version yang sama. Posisi terbaik dipilih dari run terminal
-berdasarkan final score, lalu confidence sebagai tie breaker. Response juga
+berdasarkan competitiveness score, lalu confidence sebagai tie breaker. Response juga
 menyertakan progres seluruh posisi agar frontend dapat menjelaskan prosesnya.
 
 Run terminal tidak ditimpa. Retry transient memakai exponential backoff dan
@@ -531,7 +629,20 @@ Frontend:
 
 ```bash
 cd frontend
+npm test
 npm run build
+```
+
+E2E browser memakai backend lokal, dua worker Docker, provider yang telah
+dikonfigurasi, dan Chromium Playwright. Test membuat lowongan serta kandidat
+sintetis, menjalankan upload sampai feedback/decision HR, mengambil screenshot
+desktop dan mobile, lalu membersihkan data kandidat dan mengarsipkan lowongan
+test.
+
+```bash
+cd frontend
+npx playwright install chromium
+npm run test:e2e
 ```
 
 ## Batasan Phase 6

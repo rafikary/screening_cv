@@ -9,7 +9,7 @@ from app.core.database import SessionFactory, dispose_database_engine
 from app.core.logging import configure_logging
 from app.core.settings import get_settings
 from app.modules.indexing.vector_store import ChromaVectorStore
-from app.modules.screening.providers import OpenAIScreeningEvaluator
+from app.modules.screening.agents import AgnoScreeningOrchestrator
 from app.modules.screening.service import run_screening_cycle
 
 logger = logging.getLogger("cv_screening.screening.worker")
@@ -25,7 +25,7 @@ async def run(*, once: bool) -> None:
     if SessionFactory is None:
         raise RuntimeError("DATABASE_URL is not configured")
     vector_store = ChromaVectorStore(settings)
-    evaluator = OpenAIScreeningEvaluator(settings)
+    evaluator = AgnoScreeningOrchestrator(settings)
     worker_id = _worker_id()
     try:
         while True:

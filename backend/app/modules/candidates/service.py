@@ -4,6 +4,7 @@ from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.core.supabase import SupabaseStorageAdapter
 from app.models.audit import AuditLog
 from app.models.candidate import Candidate, CandidateDocument
 from app.models.screening import ScreeningRun
@@ -15,6 +16,7 @@ from app.modules.candidates.schemas import (
     CandidatePatch,
     CandidateResponse,
 )
+from app.modules.indexing.vector_store import VectorStore
 
 
 class CandidateNotFoundError(LookupError):
@@ -54,7 +56,9 @@ def _candidate_list_item(candidate: Candidate) -> CandidateListItem:
 
 
 def candidate_response(candidate: Candidate) -> CandidateResponse:
-    documents = sorted(_live_documents(candidate), key=lambda item: item.document_version, reverse=True)
+    documents = sorted(
+        _live_documents(candidate), key=lambda item: item.document_version, reverse=True
+    )
     list_item = _candidate_list_item(candidate)
     return CandidateResponse(
         **list_item.model_dump(),
@@ -166,7 +170,9 @@ async def list_candidates(
                 Candidate.location.ilike(pattern),
             )
         )
-    total = int(await session.scalar(select(func.count(Candidate.id)).where(*filters)) or 0)
+    total = int(
+        await session.scalar(select(func.count(Candidate.id)).where(*filters)) or 0
+    )
     candidates = list(
         await session.scalars(
             select(Candidate)
@@ -202,7 +208,9 @@ async def update_candidate(
     actor_user_id: int | None,
     payload: CandidatePatch,
 ) -> CandidateResponse:
-    candidate = await get_candidate_model(session, organization_id, candidate_id, lock=True)
+    candidate = await get_candidate_model(
+        session, organization_id, candidate_id, lock=True
+    )
     changes = payload.model_dump(exclude_unset=True)
     for key, value in changes.items():
         setattr(candidate, key, value)
@@ -259,7 +267,9 @@ async def archive_candidate(
         }:
             document.processing_status = "failed"
             document.failure_code = "candidate_archived"
-            document.failure_message = "Processing was cancelled because the candidate was archived"
+            document.failure_message = (
+                "Processing was cancelled because the candidate was archived"
+            )
     await session.execute(
         update(ScreeningRun)
         .where(
@@ -284,5 +294,47 @@ async def archive_candidate(
         "candidate.archived",
         "candidate",
         candidate.id,
+    )
+    await session.commit()
+
+
+async def delete_candidate(
+    session: AsyncSession,
+    storage: SupabaseStorageAdapter,
+    vector_store: VectorStore,
+    organization_id: int,
+    candidate_id: int,
+    actor_user_id: int | None,
+) -> None:
+    candidate = await get_candidate_model(
+        session,
+        organization_id,
+        candidate_id,
+        include_deleted=True,
+    )
+    document_ids = [document.id for document in _live_documents(candidate)]
+
+    # Archive first so workers cannot create new artifacts while deletion runs.
+    await archive_candidate(session, organization_id, candidate_id, actor_user_id)
+
+    from app.modules.documents.service import delete_candidate_document
+
+    for document_id in document_ids:
+        await delete_candidate_document(
+            session,
+            storage,
+            vector_store,
+            organization_id,
+            document_id,
+            actor_user_id,
+        )
+    await record_audit(
+        session,
+        organization_id,
+        actor_user_id,
+        "candidate.deleted",
+        "candidate",
+        candidate_id,
+        {"document_count": len(document_ids)},
     )
     await session.commit()

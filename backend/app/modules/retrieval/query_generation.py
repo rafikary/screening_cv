@@ -18,12 +18,15 @@ class CriterionQuery:
 _PREFERRED_SECTIONS: dict[str, frozenset[str]] = {
     "skill": frozenset({"skills", "experience", "projects"}),
     "experience": frozenset({"experience", "summary"}),
-    "education": frozenset({"education"}),
+    "education": frozenset(
+        {"education", "certifications", "certification", "projects", "experience"}
+    ),
+    "achievement": frozenset({"achievements", "experience", "projects", "summary"}),
     "certification": frozenset({"certifications", "certification"}),
     "language": frozenset({"languages", "language", "skills"}),
     "location": frozenset({"summary", "location"}),
     "responsibility": frozenset({"experience", "projects"}),
-    "domain_knowledge": frozenset({"experience", "projects", "skills"}),
+    "domain_knowledge": frozenset({"experience", "projects", "skills", "summary"}),
     "availability": frozenset({"summary", "availability"}),
     "custom": frozenset(),
 }
@@ -46,7 +49,11 @@ def generate_criterion_query(
     query_version: str,
 ) -> CriterionQuery:
     del query_version  # The caller records the version alongside every result.
-    name = _compact(requirement.canonical_name) or _compact(requirement.name) or "requirement"
+    name = (
+        _compact(requirement.canonical_name)
+        or _compact(requirement.name)
+        or "requirement"
+    )
     display_name = _compact(requirement.name) or name
     requirement_type = requirement.requirement_type
 
@@ -60,7 +67,15 @@ def generate_criterion_query(
         else:
             lead = f"Evidence of professional experience in {name}."
     elif requirement_type == "education":
-        lead = f"Evidence of an education qualification in {name}."
+        lead = (
+            f"Evidence of formal education or an equivalent qualification in {name}, "
+            "including relevant projects, certifications, training, or professional experience."
+        )
+    elif requirement_type == "achievement":
+        lead = (
+            f"Evidence of demonstrated impact relevant to {name}, including measured "
+            "outcomes, scale, leadership, or delivery results."
+        )
     elif requirement_type == "certification":
         lead = f"Evidence of a valid certification in {name}."
     elif requirement_type == "language":
@@ -68,7 +83,10 @@ def generate_criterion_query(
     elif requirement_type == "responsibility":
         lead = f"Evidence of performing the responsibility: {name}."
     elif requirement_type == "domain_knowledge":
-        lead = f"Evidence of applied domain knowledge in {name}."
+        lead = (
+            f"Evidence of direct or conceptually equivalent applied domain knowledge in {name}, "
+            "including related business processes and workflows."
+        )
     elif requirement_type == "location":
         lead = f"Evidence related to the location requirement: {name}."
     elif requirement_type == "availability":

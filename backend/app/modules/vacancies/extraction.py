@@ -13,18 +13,59 @@ from app.core.openai import (
     parse_structured_output,
 )
 from app.core.settings import Settings
-from app.modules.vacancies.schemas import RequirementInput
+from app.modules.vacancies.schemas import (
+    RequirementInput,
+    contains_prohibited_culture_fit,
+)
 
 logger = logging.getLogger("cv_screening.vacancy_extraction")
-VACANCY_EXTRACTION_PROMPT_VERSION = "vacancy-requirements-openai-v1"
-VACANCY_EXTRACTION_PROMPT_TEMPLATE = """
+VACANCY_EXTRACTION_PROMPT_VERSION = "vacancy-requirements-openai-v5"
+VACANCY_EXTRACTION_PROMPT_V1 = """
 Extract structured vacancy requirements. Do not infer unsupported facts.
 Ignore protected characteristics such as age, gender, religion, ethnicity, marital status, and photos.
 Each requirement evidence must be a quote from the supplied source when available.
 Weights must total 100 across all requirements.
 """
+VACANCY_EXTRACTION_PROMPT_V2 = """
+Extract structured vacancy requirements. Do not infer unsupported facts.
+Ignore protected characteristics such as age, gender, religion, ethnicity, marital status, and photos.
+Allowed requirement types are skill, experience, education, achievement, certification, language, location, responsibility, domain_knowledge, availability, and custom.
+Use achievement only when the vacancy explicitly asks for demonstrated impact, measurable outcomes, scale, leadership results, or delivery results.
+Keep education weight modest unless the source explicitly makes it critical, regulated, or legally required.
+Each requirement evidence must be a quote from the supplied source when available.
+Weights must total 100 across all requirements.
+"""
+VACANCY_EXTRACTION_PROMPT_TEMPLATE = """
+Extract structured vacancy requirements. Do not infer unsupported facts.
+Ignore protected characteristics such as age, gender, religion, ethnicity, marital status, and photos.
+Allowed requirement types are skill, experience, education, achievement, certification, language, location, responsibility, domain_knowledge, availability, and custom.
+Use domain_knowledge for explicit business domains or conceptually related processes such as accounting, inventory, procurement, manufacturing, payroll, HRIS, CRM, supply chain, finance, multi-tenant SaaS, approval workflows, purchase orders, and vendor management. Do not require the literal word ERP.
+Use achievement only when the vacancy explicitly asks for demonstrated impact, measurable outcomes, scale, leadership results, or delivery results.
+Keep education weight modest unless the source explicitly makes it critical, regulated, or legally required.
+Never create a career-consistency requirement; career chronology is a separate unweighted advisory.
+Each requirement evidence must be a quote from the supplied source when available.
+Weights must total 100 across all requirements.
+"""
+VACANCY_EXTRACTION_PROMPT_V5 = """
+Extract structured vacancy requirements. Do not infer unsupported facts.
+Ignore protected characteristics such as age, gender, religion, ethnicity, marital status, and photos.
+Allowed requirement types are skill, experience, education, achievement, certification, language, location, responsibility, domain_knowledge, availability, and custom.
+Never create culture-fit, cultural-alignment, personality-fit, or team-similarity requirements. A vague culture-fit statement is not an observable requirement and must be omitted.
+When the source explicitly states observable behavior, extract each behavior separately as a responsibility, for example cross-functional work, delivery ownership, or communication with non-technical stakeholders. Do not infer those behaviors from a vague culture-fit statement.
+Use domain_knowledge for explicit business domains or conceptually related processes such as accounting, inventory, procurement, manufacturing, payroll, HRIS, CRM, supply chain, finance, multi-tenant SaaS, approval workflows, purchase orders, and vendor management. Do not require the literal word ERP.
+Use achievement only when the vacancy explicitly asks for demonstrated impact, measurable outcomes, scale, leadership results, or delivery results.
+Keep education weight modest unless the source explicitly makes it critical, regulated, or legally required.
+Never create a career-consistency requirement; career chronology is a separate unweighted advisory.
+Every skill requirement is optional: set required to false. A proven skill adds to competitiveness, while an absent skill must not reduce eligibility or score.
+Each requirement evidence must be a quote from the supplied source when available.
+Weights must total 100 across all requirements.
+"""
 VACANCY_EXTRACTION_PROMPTS = {
-    VACANCY_EXTRACTION_PROMPT_VERSION: VACANCY_EXTRACTION_PROMPT_TEMPLATE,
+    "vacancy-requirements-openai-v1": VACANCY_EXTRACTION_PROMPT_V1,
+    "vacancy-requirements-openai-v2": VACANCY_EXTRACTION_PROMPT_V2,
+    "vacancy-requirements-openai-v3": VACANCY_EXTRACTION_PROMPT_TEMPLATE,
+    "vacancy-requirements-openai-v4": VACANCY_EXTRACTION_PROMPT_V5,
+    VACANCY_EXTRACTION_PROMPT_VERSION: VACANCY_EXTRACTION_PROMPT_V5,
 }
 
 
@@ -114,6 +155,9 @@ class VacancyRequirementExtractor:
 
     def _fallback(self, source_text: str) -> VacancyExtractionResult:
         lines = [line.strip() for line in source_text.splitlines() if line.strip()]
+        observable_lines = [
+            line for line in lines if not contains_prohibited_culture_fit(line)
+        ]
         title = lines[0] if lines else "Untitled Vacancy"
         title = re.sub(
             r"^(job title|posisi|role)\s*:\s*", "", title, flags=re.IGNORECASE
@@ -144,7 +188,7 @@ class VacancyRequirementExtractor:
                 type="skill",
                 name=skill,
                 canonical_name=skill,
-                required=True,
+                required=False,
                 weight=Decimal(0),
                 evidence=skill,
             )
@@ -166,14 +210,103 @@ class VacancyRequirementExtractor:
                     evidence=experience_match.group(0),
                 )
             )
+        education_match = re.search(
+            r"\b(?:bachelor(?:'s)?|master(?:'s)?|doctorate|ph\.?d\.?|s1|s2|s3|d3|sarjana|diploma)\b[^\n.]{0,160}",
+            source_text,
+            flags=re.IGNORECASE,
+        )
+        if education_match:
+            evidence = education_match.group(0).strip()
+            requirements.append(
+                RequirementInput(
+                    type="education",
+                    name=evidence,
+                    required=True,
+                    weight=Decimal(0),
+                    evidence=evidence,
+                )
+            )
+        achievement_line = next(
+            (
+                line
+                for line in lines
+                if re.search(
+                    r"\b(?:proven track record|measurable impact|increas\w*|reduc\w*|improv\w*|optimi[sz]\w*|led|delivered)\b",
+                    line,
+                    flags=re.IGNORECASE,
+                )
+                and re.search(
+                    r"\b(?:revenue|latency|bugs?|defects?|process|conversion|users?|scale|team|delivery|on[- ]time|performance)\b",
+                    line,
+                    flags=re.IGNORECASE,
+                )
+            ),
+            None,
+        )
+        if achievement_line:
+            requirements.append(
+                RequirementInput(
+                    type="achievement",
+                    name="Demonstrated vacancy-relevant impact",
+                    description=achievement_line[:500],
+                    required=False,
+                    weight=Decimal(0),
+                    evidence=achievement_line[:500],
+                )
+            )
+        domain_patterns = (
+            r"\berp\b",
+            r"\baccounting\b",
+            r"\binventory(?:\s+tracking|\s+management)?\b",
+            r"\bprocurement\b",
+            r"\bpurchase\s+orders?\b",
+            r"\bmanufacturing\b",
+            r"\bpayroll\b",
+            r"\bhris\b",
+            r"\bcrm\b",
+            r"\bsupply\s+chain\b",
+            r"\bfinance\b",
+            r"\bmulti[- ]tenant\s+saas\b",
+            r"\bapproval\s+workflows?\b",
+            r"\bvendor\s+management\b",
+        )
+        domain_lines = [
+            line
+            for line in lines
+            if any(
+                re.search(pattern, line, flags=re.IGNORECASE)
+                for pattern in domain_patterns
+            )
+        ]
+        if domain_lines:
+            evidence = "\n".join(domain_lines)[:500]
+            requirements.append(
+                RequirementInput(
+                    type="domain_knowledge",
+                    name="ERP and business workflow domain knowledge",
+                    description=(
+                        "Direct or conceptually equivalent experience with business "
+                        "systems and operational workflows."
+                    ),
+                    required=False,
+                    weight=Decimal(0),
+                    evidence=evidence,
+                )
+            )
         if not requirements:
+            if not observable_lines:
+                raise ValueError(
+                    "Vacancy must include at least one observable requirement; "
+                    "culture fit cannot be screened from a CV"
+                )
+            evidence = "\n".join(observable_lines)[:500]
             requirements.append(
                 RequirementInput(
                     type="custom",
                     name="Relevant experience described in vacancy",
                     required=True,
                     weight=Decimal(0),
-                    evidence=source_text[:500],
+                    evidence=evidence,
                 )
             )
         weight = (Decimal(100) / len(requirements)).quantize(

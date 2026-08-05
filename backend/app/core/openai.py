@@ -1,11 +1,16 @@
+import json
+import logging
+from collections.abc import Callable
 from typing import Any
 from urllib.parse import urlparse
 
 import openai
 from openai import AsyncOpenAI
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from app.core.settings import Settings
+
+logger = logging.getLogger(__name__)
 
 
 class OpenAIStructuredOutputError(RuntimeError):
@@ -68,6 +73,57 @@ def _structured_api_mode(settings: Settings) -> str:
     return "responses" if hostname == "api.openai.com" else "chat_completions"
 
 
+def _uses_official_openai(settings: Settings) -> bool:
+    hostname = (urlparse(settings.openai_base_url).hostname or "").casefold()
+    return hostname == "api.openai.com"
+
+
+def _guided_json_instructions[StructuredOutput: BaseModel](
+    instructions: str,
+    output_type: type[StructuredOutput],
+) -> str:
+    schema = json.dumps(output_type.model_json_schema(), ensure_ascii=True)
+    return (
+        f"{instructions.rstrip()}\n\n"
+        "Return exactly one JSON object. It must validate against this JSON Schema. "
+        "Do not add markdown fences, commentary, or fields outside the schema.\n"
+        f"<json_schema>{schema}</json_schema>"
+    )
+
+
+def _content_as_text(content: object) -> str | None:
+    if isinstance(content, str):
+        return content.strip() or None
+    if not isinstance(content, list):
+        return None
+
+    parts: list[str] = []
+    for part in content:
+        if isinstance(part, str):
+            parts.append(part)
+            continue
+        if isinstance(part, dict):
+            value = part.get("text") or part.get("content")
+        else:
+            value = getattr(part, "text", None) or getattr(part, "content", None)
+        if isinstance(value, str):
+            parts.append(value)
+    text = "".join(parts).strip()
+    return text or None
+
+
+def _decode_json_content(content: str) -> object:
+    value = content.strip()
+    if value.startswith("```"):
+        _, _, value = value.partition("\n")
+        value = value.rsplit("```", 1)[0].strip()
+    start = value.find("{")
+    if start < 0:
+        raise ValueError("Structured response did not contain a JSON object")
+    payload, _ = json.JSONDecoder().raw_decode(value[start:])
+    return payload
+
+
 async def parse_structured_output[StructuredOutput: BaseModel](
     client: AsyncOpenAI,
     settings: Settings,
@@ -78,10 +134,14 @@ async def parse_structured_output[StructuredOutput: BaseModel](
     output_type: type[StructuredOutput],
     max_output_tokens: int,
     code_prefix: str,
+    gateway_json_contract: str | None = None,
+    output_normalizer: Callable[[object], object] | None = None,
+    gateway_extra_body: dict[str, object] | None = None,
 ) -> StructuredOutput:
     mode = _structured_api_mode(settings)
+    completion: Any
     try:
-        if mode == "responses":
+        if mode == "responses" and _uses_official_openai(settings):
             response = await client.responses.parse(
                 model=model,
                 instructions=instructions,
@@ -97,15 +157,35 @@ async def parse_structured_output[StructuredOutput: BaseModel](
                 code_prefix=code_prefix,
             )
 
-        completion = await client.chat.completions.parse(
-            model=model,
-            messages=[
-                {"role": "system", "content": instructions},
-                {"role": "user", "content": input_text},
-            ],
-            response_format=output_type,
-            max_completion_tokens=max_output_tokens,
-        )
+        if _uses_official_openai(settings):
+            completion = await client.chat.completions.parse(
+                model=model,
+                messages=[
+                    {"role": "system", "content": instructions},
+                    {"role": "user", "content": input_text},
+                ],
+                response_format=output_type,
+                max_completion_tokens=max_output_tokens,
+            )
+        else:
+            system_content = (
+                f"{instructions.rstrip()}\n\n{gateway_json_contract.strip()}"
+                if gateway_json_contract
+                else _guided_json_instructions(instructions, output_type)
+            )
+            completion = await client.chat.completions.create(
+                model=model,
+                messages=[
+                    {
+                        "role": "system",
+                        "content": system_content,
+                    },
+                    {"role": "user", "content": input_text},
+                ],
+                response_format={"type": "json_object"},
+                max_completion_tokens=max_output_tokens,
+                extra_body=gateway_extra_body,
+            )
     except (AttributeError, TypeError) as exc:
         raise OpenAIStructuredOutputError(
             f"{code_prefix}_malformed_response",
@@ -113,25 +193,60 @@ async def parse_structured_output[StructuredOutput: BaseModel](
             retryable=True,
         ) from exc
 
-    choices = getattr(completion, "choices", None)
-    if not choices:
+    try:
+        choices = getattr(completion, "choices", None)
+        if not choices:
+            raise ValueError("Completion did not contain a choice")
+        message = choices[0].message
+        if not _uses_official_openai(settings):
+            raw_content = getattr(message, "content", None)
+            content = _content_as_text(raw_content)
+            if content is None:
+                reasoning_content = _content_as_text(
+                    getattr(message, "reasoning_content", None)
+                )
+                logger.warning(
+                    "openai_compatible_empty_structured_response "
+                    "model=%s code_prefix=%s finish_reason=%s content_type=%s "
+                    "content_length=%s has_reasoning_content=%s "
+                    "reasoning_content_length=%s has_refusal=%s",
+                    model,
+                    code_prefix,
+                    getattr(choices[0], "finish_reason", None),
+                    type(raw_content).__name__,
+                    len(raw_content) if isinstance(raw_content, str) else 0,
+                    reasoning_content is not None,
+                    len(reasoning_content) if reasoning_content else 0,
+                    bool(getattr(message, "refusal", None)),
+                )
+                raise OpenAIStructuredOutputError(
+                    f"{code_prefix}_refused_or_empty",
+                    "The configured model returned no usable structured response",
+                    retryable=True,
+                )
+            payload = _decode_json_content(content)
+            if output_normalizer is not None:
+                payload = output_normalizer(payload)
+            return output_type.model_validate(payload)
+        parsed = getattr(message, "parsed", None)
+        if parsed is None:
+            refusal = getattr(message, "refusal", None)
+            raise OpenAIStructuredOutputError(
+                f"{code_prefix}_refused_or_empty",
+                "The configured model returned no usable structured response",
+                retryable=not bool(refusal),
+            )
+        if isinstance(parsed, output_type):
+            return parsed
+        return output_type.model_validate(parsed)
+    except OpenAIStructuredOutputError:
+        raise
+    except (json.JSONDecodeError, ValidationError, ValueError, TypeError, AttributeError) as exc:
         raise OpenAIStructuredOutputError(
             f"{code_prefix}_malformed_response",
             "The configured OpenAI-compatible provider returned an invalid structured response",
             retryable=True,
-        )
-    message = choices[0].message
-    parsed = getattr(message, "parsed", None)
-    if parsed is None:
-        refusal = getattr(message, "refusal", None)
-        raise OpenAIStructuredOutputError(
-            f"{code_prefix}_refused_or_empty",
-            "The configured model returned no usable structured response",
-            retryable=not bool(refusal),
-        )
-    if isinstance(parsed, output_type):
-        return parsed
-    return output_type.model_validate(parsed)
+        ) from exc
 
 
 def classify_openai_error(

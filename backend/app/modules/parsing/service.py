@@ -51,6 +51,7 @@ from app.modules.parsing.quality import (
     EvidenceValidationError,
     assess_parse_quality,
     calculate_total_experience_months,
+    reconcile_profile_evidence,
     validate_profile_evidence,
 )
 
@@ -532,6 +533,13 @@ async def process_claimed_job(
             extraction_latency_ms = round(
                 (time.perf_counter() - stage_started) * 1000, 2
             )
+            evidence_resolution = reconcile_profile_evidence(
+                extraction.profile,
+                normalized,
+            )
+            extraction = extraction.model_copy(
+                update={"profile": evidence_resolution.profile}
+            )
             try:
                 validate_profile_evidence(extraction.profile, normalized)
             except EvidenceValidationError as exc:
@@ -545,6 +553,31 @@ async def process_claimed_job(
                 extraction.profile,
                 manual_review_threshold=settings.parsing_manual_review_threshold,
             )
+            quality = quality.model_copy(
+                update={
+                    "signals": {
+                        **quality.signals,
+                        "profile_evidence_canonicalized": (
+                            evidence_resolution.canonicalized_count
+                        ),
+                        "profile_evidence_dropped": evidence_resolution.dropped_count,
+                    }
+                }
+            )
+            if (
+                evidence_resolution.canonicalized_count
+                or evidence_resolution.dropped_count
+            ):
+                logger.info(
+                    "candidate_profile_evidence_reconciled",
+                    extra={
+                        "component": "profile_extraction",
+                        "canonicalized_count": (
+                            evidence_resolution.canonicalized_count
+                        ),
+                        "dropped_count": evidence_resolution.dropped_count,
+                    },
+                )
             parse_result.metadata.update(
                 {
                     "download_latency_ms": download_latency_ms,

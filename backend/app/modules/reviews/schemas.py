@@ -6,8 +6,10 @@ from pydantic import BaseModel, Field
 
 from app.modules.screening.schemas import (
     ConfidenceLevel,
+    EligibilityStatus,
     MatchStatus,
     Recommendation,
+    RecruiterSummaryResponse,
 )
 
 HumanDecision = Literal["shortlist", "hold", "interview", "reject"]
@@ -40,6 +42,8 @@ class ReviewCriterionSummary(BaseModel):
     match_status: MatchStatus
     normalized_score: Decimal
     confidence_score: Decimal
+    score_dimension: str
+    configured_weight: Decimal
     evidence_count: int
 
 
@@ -50,6 +54,14 @@ class ReviewBoardItem(BaseModel):
     candidate_name: str
     document_id: int
     final_score: Decimal
+    competitiveness_score: Decimal
+    eligibility_status: EligibilityStatus | None
+    must_have_met: int | None
+    must_have_total: int | None
+    critical_missing: list[str]
+    unclear_requirements: list[str]
+    strengths: list[str]
+    recruiter_summary: RecruiterSummaryResponse | None = None
     confidence_score: Decimal
     confidence_level: ConfidenceLevel
     ai_recommendation: Recommendation

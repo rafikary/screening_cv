@@ -55,8 +55,8 @@ class Settings(BaseSettings):
     parsing_worker_idle_seconds: float = Field(default=2.0, ge=0.1, le=60)
     parsing_extraction_max_chars: int = Field(default=120_000, ge=10_000, le=500_000)
     candidate_profile_schema_version: str = "candidate-profile-v1"
-    candidate_profile_prompt_version: str = "candidate-profile-openai-v1"
-    candidate_profile_model: str = "gpt-5.6-terra"
+    candidate_profile_prompt_version: str = "candidate-profile-openai-v3"
+    candidate_profile_model: str = "deepseek-v4-flash"
     candidate_profile_max_output_tokens: int = Field(default=6000, ge=512, le=32_000)
 
     chunking_version: str = "cv-section-v1"
@@ -83,7 +83,7 @@ class Settings(BaseSettings):
     chroma_candidate_collection: str = "candidate_cv_chunks_v1"
 
     retrieval_version: str = "candidate-retrieval-v1"
-    retrieval_query_version: str = "criterion-query-v1"
+    retrieval_query_version: str = "criterion-query-v3"
     retrieval_reranker_version: str = "weighted-evidence-v1"
     retrieval_default_top_k: int = Field(default=5, ge=1, le=10)
     retrieval_max_top_k: int = Field(default=10, ge=1, le=25)
@@ -94,16 +94,19 @@ class Settings(BaseSettings):
     retrieval_moderate_score: float = Field(default=0.45, ge=0, le=1)
     retrieval_strong_score: float = Field(default=0.72, ge=0, le=1)
 
-    screening_scoring_version: str = "screening-score-v3"
-    screening_rule_version: str = "screening-rules-v1"
+    screening_scoring_version: str = "screening-score-v10"
+    screening_rule_version: str = "screening-rules-v5"
     screening_semantic_version: str = "screening-semantic-v1"
-    screening_confidence_version: str = "screening-confidence-v1"
-    screening_prompt_version: str = "evidence-evaluator-openai-v1"
-    screening_evaluator_provider: Literal["openai"] = "openai"
-    screening_evaluator_model: str = "gpt-5.6-terra"
+    screening_confidence_version: str = "screening-confidence-v3"
+    screening_prompt_version: str = "agno-screening-agents-v5"
+    screening_evaluator_provider: Literal["agno"] = "agno"
+    screening_tool_call_mode: Literal["auto", "native", "application"] = "auto"
+    screening_orchestrator_version: str = "agno-screening-orchestrator-v5"
+    screening_critic_version: str = "evidence-critic-v1"
+    screening_evaluator_model: str = "deepseek-v4-flash"
     screening_evaluator_timeout_seconds: float = Field(default=60.0, ge=1, le=300)
     screening_evaluator_max_retries: int = Field(default=2, ge=0, le=10)
-    screening_evaluator_max_output_tokens: int = Field(default=1200, ge=256, le=8192)
+    screening_evaluator_max_output_tokens: int = Field(default=4000, ge=256, le=8192)
     screening_llm_concurrency: int = Field(default=3, ge=1, le=20)
     screening_rule_weight: float = Field(default=0.45, ge=0, le=1)
     screening_semantic_weight: float = Field(default=0.25, ge=0, le=1)
@@ -117,6 +120,8 @@ class Settings(BaseSettings):
     screening_confidence_medium: float = Field(default=60.0, ge=0, le=100)
     screening_confidence_low: float = Field(default=40.0, ge=0, le=100)
     screening_default_evidence_top_k: int = Field(default=5, ge=1, le=10)
+    screening_career_evidence_max_chunks: int = Field(default=20, ge=1, le=50)
+    screening_career_evidence_max_chars: int = Field(default=20_000, ge=1000, le=50_000)
     screening_max_candidates_per_request: int = Field(default=100, ge=1, le=500)
     screening_job_max_attempts: int = Field(default=3, ge=1, le=20)
     screening_job_lease_seconds: int = Field(default=300, ge=30, le=3600)
@@ -129,7 +134,7 @@ class Settings(BaseSettings):
     openai_api_key: str | None = None
     openai_base_url: str = "https://api.openai.com/v1"
     openai_api_mode: Literal["auto", "responses", "chat_completions"] = "auto"
-    openai_model: str = "gpt-5.6-terra"
+    openai_model: str = "deepseek-v4-flash"
     openai_timeout_seconds: float = Field(default=60.0, ge=1, le=300)
     openai_max_retries: int = Field(default=2, ge=0, le=10)
     openai_max_output_tokens: int = Field(default=6000, ge=512, le=32_000)
@@ -137,7 +142,7 @@ class Settings(BaseSettings):
         "none", "low", "medium", "high", "xhigh", "max"
     ] = "low"
     screening_disable_ai: bool = False
-    vacancy_extraction_prompt_version: str = "vacancy-requirements-openai-v1"
+    vacancy_extraction_prompt_version: str = "vacancy-requirements-openai-v5"
 
     model_config = SettingsConfigDict(
         env_file=BACKEND_DIR / ".env",
@@ -176,9 +181,11 @@ class Settings(BaseSettings):
     @classmethod
     def migrate_legacy_prompt_versions(cls, value: object) -> object:
         migrations = {
-            "candidate-profile-v1": "candidate-profile-openai-v1",
-            "evidence-evaluator-v1": "evidence-evaluator-openai-v1",
-            "vacancy-requirements-v1": "vacancy-requirements-openai-v1",
+            "candidate-profile-v1": "candidate-profile-openai-v3",
+            "candidate-profile-openai-v2": "candidate-profile-openai-v3",
+            "evidence-evaluator-v1": "agno-screening-agents-v5",
+            "evidence-evaluator-openai-v1": "agno-screening-agents-v5",
+            "vacancy-requirements-v1": "vacancy-requirements-openai-v5",
         }
         return migrations.get(value, value) if isinstance(value, str) else value
 
@@ -190,14 +197,18 @@ class Settings(BaseSettings):
         if isinstance(value, str) and value.lower().startswith(
             ("gemini-", "models/gemini-")
         ):
-            return "gpt-5.6-terra"
+            return "deepseek-v4-flash"
         return value
 
     @field_validator("screening_evaluator_provider", mode="before")
     @classmethod
     def migrate_legacy_evaluator_provider(cls, value: object) -> object:
-        if isinstance(value, str) and value.lower() in {"google", "gemini"}:
-            return "openai"
+        if isinstance(value, str) and value.lower() in {
+            "google",
+            "gemini",
+            "openai",
+        }:
+            return "agno"
         return value
 
     @property

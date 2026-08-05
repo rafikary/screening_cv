@@ -18,6 +18,7 @@ from app.core.dependencies import (
     get_organization_id,
     get_required_db_session,
     get_storage_adapter,
+    get_vector_store_adapter,
 )
 from app.core.settings import Settings
 from app.core.supabase import SupabaseStorageAdapter
@@ -32,6 +33,7 @@ from app.modules.candidates.service import (
     CandidateNotFoundError,
     archive_candidate,
     create_candidate,
+    delete_candidate,
     get_candidate,
     list_candidates,
     update_candidate,
@@ -40,6 +42,7 @@ from app.modules.documents.service import (
     CandidateDocumentStorageError,
     upload_candidate_document,
 )
+from app.modules.indexing.vector_store import ChromaVectorStore
 from app.utils.files import InvalidUpload, UploadTooLarge, read_validated_upload
 
 router = APIRouter(prefix="/api/v1/candidates", tags=["candidates"])
@@ -48,6 +51,7 @@ OrganizationId = Annotated[int, Depends(get_organization_id)]
 ActorUserId = Annotated[int | None, Depends(get_actor_user_id)]
 AppSettings = Annotated[Settings, Depends(get_app_settings)]
 Storage = Annotated[SupabaseStorageAdapter, Depends(get_storage_adapter)]
+VectorStore = Annotated[ChromaVectorStore, Depends(get_vector_store_adapter)]
 CandidateCv = Annotated[UploadFile, File(...)]
 
 
@@ -176,14 +180,20 @@ async def archive(
     organization_id: OrganizationId,
     actor_user_id: ActorUserId,
     session: Session,
+    storage: Storage,
+    vector_store: VectorStore,
 ) -> Response:
     try:
-        await archive_candidate(
+        await delete_candidate(
             session,
+            storage,
+            vector_store,
             organization_id,
             candidate_id,
             actor_user_id,
         )
     except CandidateNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except CandidateDocumentStorageError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     return Response(status_code=status.HTTP_204_NO_CONTENT)

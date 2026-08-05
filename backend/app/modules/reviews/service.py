@@ -23,6 +23,7 @@ from app.modules.screening.service import (
     ScreeningNotFoundError,
     ScreeningStateError,
     get_vacancy_ranking,
+    recruiter_summary_response,
 )
 
 
@@ -280,6 +281,8 @@ async def get_review_board(
                 match_status=cast(MatchStatus, criterion.match_status),
                 normalized_score=criterion.normalized_score,
                 confidence_score=criterion.confidence_score,
+                score_dimension=criterion.score_dimension,
+                configured_weight=criterion.configured_weight,
                 evidence_count=len(criterion.evidence),
             )
             for criterion in run.criterion_results
@@ -292,6 +295,14 @@ async def get_review_board(
                 candidate_name=ranking_item.candidate_name,
                 document_id=ranking_item.document_id,
                 final_score=ranking_item.final_score,
+                competitiveness_score=ranking_item.competitiveness_score,
+                eligibility_status=ranking_item.eligibility_status,
+                must_have_met=run.must_have_met,
+                must_have_total=run.must_have_total,
+                critical_missing=list(run.critical_missing_json or []),
+                unclear_requirements=list(run.unclear_requirements_json or []),
+                strengths=list(run.strengths_json or []),
+                recruiter_summary=recruiter_summary_response(run),
                 confidence_score=ranking_item.confidence_score,
                 confidence_level=ranking_item.confidence_level,
                 ai_recommendation=ranking_item.recommendation,

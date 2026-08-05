@@ -1,3 +1,4 @@
+import json
 import logging
 from datetime import UTC, date, datetime
 from types import SimpleNamespace
@@ -22,11 +23,13 @@ from app.modules.parsing.providers import (
     LlamaParseAdapter,
     OpenAICandidateProfileExtractor,
     ProviderProcessingError,
+    compact_profile_input,
 )
 from app.modules.parsing.quality import (
     EvidenceValidationError,
     assess_parse_quality,
     calculate_total_experience_months,
+    reconcile_profile_evidence,
     validate_profile_evidence,
 )
 from app.modules.parsing.queries import (
@@ -116,7 +119,7 @@ def _extraction_result() -> ProfileExtractionResult:
         metadata=ExtractionMetadata(
             provider="openai",
             model="gpt-5.6-terra",
-            prompt_version="candidate-profile-openai-v1",
+            prompt_version="candidate-profile-openai-v2",
         ),
     )
 
@@ -264,6 +267,139 @@ def test_evidence_must_be_verbatim_on_the_claimed_page() -> None:
         validate_profile_evidence(invalid, parsed)
 
 
+def test_profile_evidence_reconciliation_anchors_formatting_drift_to_page() -> None:
+    parsed = normalize_provider_pages(
+        [
+            ParsedPage(
+                page_number=1,
+                markdown=(
+                    "# Skills\n"
+                    "- Built **production-grade** APIs & RAG workflows.\n"
+                    "- Python and FastAPI"
+                ),
+            )
+        ]
+    )
+    profile = CandidateProfileExtraction(
+        skills=[
+            CandidateSkillExtraction(
+                name="RAG",
+                canonical_name="RAG",
+                evidence_level=4,
+                source_section="skills",
+                source_page=1,
+                source_text="Built production grade APIs and RAG workflows",
+            )
+        ]
+    )
+
+    resolution = reconcile_profile_evidence(profile, parsed)
+
+    assert resolution.canonicalized_count == 1
+    assert resolution.dropped_count == 0
+    assert resolution.profile.skills[0].source_text == (
+        "- Built **production-grade** APIs & RAG workflows."
+    )
+    assert profile.skills[0].source_text == (
+        "Built production grade APIs and RAG workflows"
+    )
+    validate_profile_evidence(resolution.profile, parsed)
+
+
+def test_profile_evidence_reconciliation_uses_item_identity_as_grounded_fallback() -> (
+    None
+):
+    parsed = normalize_provider_pages(_pages())
+    profile = _profile().model_copy(deep=True)
+    profile.skills[0].source_text = "Built backend services with the FastAPI framework."
+
+    resolution = reconcile_profile_evidence(profile, parsed)
+
+    assert resolution.canonicalized_count == 1
+    assert resolution.dropped_count == 0
+    assert resolution.profile.skills[0].source_page == 2
+    assert resolution.profile.skills[0].source_text == (
+        "Developed production APIs using FastAPI."
+    )
+    assert resolution.profile.skills[0].evidence_level == 1
+    assert resolution.profile.skills[0].experience_months is None
+    validate_profile_evidence(resolution.profile, parsed)
+
+
+def test_profile_evidence_reconciliation_does_not_use_partial_word_anchor() -> None:
+    parsed = normalize_provider_pages(
+        [ParsedPage(page_number=1, markdown="# Skills\nNoSQL databases")]
+    )
+    profile = CandidateProfileExtraction(
+        skills=[
+            CandidateSkillExtraction(
+                name="SQL",
+                canonical_name="SQL",
+                evidence_level=1,
+                source_page=1,
+                source_text="SQL",
+            )
+        ]
+    )
+
+    resolution = reconcile_profile_evidence(profile, parsed)
+
+    assert resolution.profile.skills == []
+    assert resolution.dropped_count == 1
+
+
+def test_experience_identity_fallback_requires_company_and_position() -> None:
+    parsed = normalize_provider_pages(
+        [
+            ParsedPage(
+                page_number=1,
+                markdown="# Experience\nBackend Engineer at Different Company",
+            )
+        ]
+    )
+    profile = CandidateProfileExtraction(
+        experiences=[
+            CandidateExperienceExtraction(
+                company="Company A",
+                position="Backend Engineer",
+                source_page=1,
+                source_text="Led backend delivery at Company A.",
+            )
+        ]
+    )
+
+    resolution = reconcile_profile_evidence(profile, parsed)
+
+    assert resolution.profile.experiences == []
+    assert resolution.dropped_count == 1
+
+
+def test_profile_evidence_reconciliation_corrects_page_and_drops_only_unsupported_claim() -> (
+    None
+):
+    parsed = normalize_provider_pages(_pages())
+    profile = _profile().model_copy(deep=True)
+    profile.experiences[0].source_page = 1
+    profile.skills.append(
+        CandidateSkillExtraction(
+            name="Kubernetes",
+            canonical_name="Kubernetes",
+            evidence_level=4,
+            source_section="experience",
+            source_page=2,
+            source_text="Led Kubernetes infrastructure at global scale.",
+        )
+    )
+
+    resolution = reconcile_profile_evidence(profile, parsed)
+
+    assert resolution.canonicalized_count == 1
+    assert resolution.dropped_count == 1
+    assert resolution.profile.experiences[0].source_page == 2
+    assert [item.name for item in resolution.profile.skills] == ["FastAPI"]
+    validate_profile_evidence(resolution.profile, parsed)
+
+
 def test_total_experience_counts_overlapping_months_once() -> None:
     profile = CandidateProfileExtraction(
         experiences=[
@@ -310,6 +446,31 @@ def test_parse_quality_marks_low_signal_document_for_manual_review() -> None:
     assert result.signals["total_pages"] == 1
 
 
+def test_parse_quality_blocks_ambiguous_multi_column_section_layout() -> None:
+    parsed = normalize_provider_pages(
+        [
+            ParsedPage(
+                page_number=1,
+                markdown=(
+                    "SKILLS | WORK EXPERIENCE\n"
+                    "Python, FastAPI | Backend Engineer, Example Systems\n"
+                    "PostgreSQL, Docker | Built production APIs\n\n"
+                    "EDUCATION\nBachelor of Computer Science"
+                ),
+            )
+        ]
+    )
+
+    result = assess_parse_quality(
+        parsed,
+        CandidateProfileExtraction(),
+        manual_review_threshold=65,
+    )
+
+    assert result.signals["compound_section_heading_count"] == 1
+    assert "ambiguous_section_layout" in result.manual_review_reasons
+
+
 @pytest.mark.asyncio
 async def test_llamaparse_adapter_uses_async_bytes_and_page_metadata(
     monkeypatch: pytest.MonkeyPatch,
@@ -353,9 +514,11 @@ async def test_llamaparse_adapter_uses_async_bytes_and_page_metadata(
     assert calls["upload_file"] == ("candidate.pdf", b"%PDF-test", "application/pdf")
     assert calls["expand"] == ["markdown", "metadata"]
     assert calls["verbose"] is False
+    assert "agentic_options" not in calls
     assert calls["closed"] is True
     assert result.pages[0].confidence == 0.91
     assert result.provider_job_id == "job-1"
+    assert result.metadata["layout_quality_gate"] == "resume-section-layout-v1"
 
 
 @pytest.mark.asyncio
@@ -368,10 +531,12 @@ async def test_profile_extractor_requires_configuration_and_prompt_forbids_infer
         await extractor.extract("## skills\nPython")
 
     assert error.value.code == "profile_extractor_not_configured"
-    prompt = PROFILE_PROMPTS["candidate-profile-openai-v1"].lower()
+    prompt = PROFILE_PROMPTS["candidate-profile-openai-v2"].lower()
     assert "never infer" in prompt
     assert "protected traits" in prompt
-    assert "exact, verbatim source_text" in prompt
+    assert "character-for-character" in prompt
+    assert "never paraphrase" in prompt
+    assert "synthetic section headings" in prompt
 
 
 @pytest.mark.asyncio
@@ -400,6 +565,7 @@ async def test_profile_extractor_uses_pydantic_structured_output(
         Settings(
             _env_file=None,
             openai_api_key="configured",
+            openai_base_url="https://api.openai.com/v1",
             openai_api_mode="responses",
         )
     )
@@ -413,6 +579,150 @@ async def test_profile_extractor_uses_pydantic_structured_output(
     assert calls["max_output_tokens"] == 6000
     assert calls["store"] is False
     assert calls["closed"] is True
+
+
+@pytest.mark.asyncio
+async def test_profile_extractor_normalizes_compatible_gateway_output(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: dict[str, Any] = {}
+
+    class Completions:
+        async def create(self, **kwargs: Any) -> Any:
+            calls.update(kwargs)
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(
+                            content=json.dumps(
+                                {
+                                    "summary": "Backend engineer.",
+                                    "education_level": None,
+                                    "skills": [
+                                        {
+                                            "name": "FastAPI",
+                                            "canonical_name": "FastAPI",
+                                            "evidence_level": "explicit",
+                                            "experience_months": None,
+                                            "source_section": "Skills",
+                                            "source_page": None,
+                                            "source_text": "Python and FastAPI",
+                                        }
+                                    ],
+                                    "experiences": [
+                                        {
+                                            "company": "Example Systems",
+                                            "position": "Backend Engineer",
+                                            "start_date": "2023",
+                                            "end_date": "Present",
+                                            "is_current": True,
+                                            "dates_ambiguous": False,
+                                            "description": "Built APIs.",
+                                            "source_page": None,
+                                            "source_text": "Backend Engineer at Example Systems",
+                                        }
+                                    ],
+                                }
+                            ),
+                            refusal=None,
+                        )
+                    )
+                ]
+            )
+
+    class FakeClient:
+        chat = SimpleNamespace(completions=Completions())
+
+        async def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(
+        "app.modules.parsing.providers.create_openai_client",
+        lambda _settings: FakeClient(),
+    )
+    extractor = OpenAICandidateProfileExtractor(
+        Settings(
+            _env_file=None,
+            openai_api_key="configured",
+            openai_base_url="https://gateway.example/v1",
+            candidate_profile_prompt_version="candidate-profile-openai-v3",
+        )
+    )
+
+    result = await extractor.extract("## skills\n<!-- page:1 -->\nPython and FastAPI")
+
+    assert result.profile.skills[0].evidence_level == 1
+    assert result.profile.skills[0].source_page == 1
+    assert result.profile.experiences[0].start_date is None
+    assert result.profile.experiences[0].end_date is None
+    assert result.profile.experiences[0].dates_ambiguous is True
+    assert "json_schema" not in calls["messages"][0]["content"]
+
+
+@pytest.mark.asyncio
+async def test_profile_extractor_retries_empty_gateway_response_with_compact_contract(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[dict[str, Any]] = []
+
+    class Completions:
+        async def create(self, **kwargs: Any) -> Any:
+            calls.append(kwargs)
+            content = None if len(calls) == 1 else '{"summary":null,"education_level":null,"skills":[],"experiences":[]}'
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        finish_reason="stop",
+                        message=SimpleNamespace(content=content, refusal=None),
+                    )
+                ]
+            )
+
+    class FakeClient:
+        chat = SimpleNamespace(completions=Completions())
+
+        async def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(
+        "app.modules.parsing.providers.create_openai_client",
+        lambda _settings: FakeClient(),
+    )
+    extractor = OpenAICandidateProfileExtractor(
+        Settings(
+            _env_file=None,
+            openai_api_key="configured",
+            openai_base_url="https://gateway.example/v1",
+            candidate_profile_prompt_version="candidate-profile-openai-v3",
+        )
+    )
+
+    result = await extractor.extract(
+        "## skills\n<!-- page:1 -->\nPython and FastAPI\n\n## experience\nBuilt APIs."
+    )
+
+    assert result.profile.skills == []
+    assert len(calls) == 2
+    assert calls[0]["extra_body"] == {"reasoning_effort": "none"}
+    assert calls[1]["extra_body"] == {"reasoning_effort": "none"}
+    assert "maximum 8 skills" in calls[1]["messages"][0]["content"].lower()
+
+
+def test_compact_profile_input_prioritizes_screening_sections_within_budget() -> None:
+    source = "\n\n".join(
+        [
+            "## summary\n<!-- page:1 -->\n" + "Summary text. " * 30,
+            "## education\n<!-- page:1 -->\n" + "Education text. " * 30,
+            "## skills\n<!-- page:1 -->\n" + "Python, FastAPI. " * 30,
+            "## experience\n<!-- page:1 -->\n" + "Built production APIs. " * 30,
+        ]
+    )
+
+    compacted = compact_profile_input(source, max_chars=360)
+
+    assert len(compacted) <= 360
+    assert compacted.index("## experience") < compacted.index("## skills")
+    assert "<!-- page:1 -->" in compacted
 
 
 class FakeStorage:
@@ -456,7 +766,7 @@ def _claimed() -> ClaimedDocumentJob:
 
 
 @pytest.mark.asyncio
-async def test_worker_orchestration_persists_private_artifact_and_all_stages(
+async def test_worker_orchestration_reconciles_evidence_and_persists_all_stages(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     stages: list[tuple[str, int]] = []
@@ -483,7 +793,22 @@ async def test_worker_orchestration_persists_private_artifact_and_all_stages(
 
     class Extractor:
         async def extract(self, _text: str) -> ProfileExtractionResult:
-            return _extraction_result()
+            extraction = _extraction_result()
+            profile = extraction.profile.model_copy(deep=True)
+            profile.skills[
+                0
+            ].source_text = "Built backend services with the FastAPI framework."
+            profile.skills.append(
+                CandidateSkillExtraction(
+                    name="Kubernetes",
+                    canonical_name="Kubernetes",
+                    evidence_level=4,
+                    source_section="experience",
+                    source_page=2,
+                    source_text="Led Kubernetes infrastructure at global scale.",
+                )
+            )
+            return extraction.model_copy(update={"profile": profile})
 
     monkeypatch.setattr("app.modules.parsing.service._transition_stage", transition)
     monkeypatch.setattr("app.modules.parsing.service._lease_heartbeat", heartbeat)
@@ -523,6 +848,14 @@ async def test_worker_orchestration_persists_private_artifact_and_all_stages(
     assert persisted_parse.metadata["parser_latency_ms"] >= 0
     assert persisted_parse.metadata["extraction_latency_ms"] >= 0
     assert persisted_parse.metadata["processing_latency_ms"] >= 0
+    persisted_extraction = persisted["args"][5]
+    assert [item.name for item in persisted_extraction.profile.skills] == ["FastAPI"]
+    assert persisted_extraction.profile.skills[0].source_text == (
+        "Developed production APIs using FastAPI."
+    )
+    persisted_quality = persisted["args"][6]
+    assert persisted_quality.signals["profile_evidence_canonicalized"] == 1
+    assert persisted_quality.signals["profile_evidence_dropped"] == 1
     assert storage.deletes == []
 
 

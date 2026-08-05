@@ -31,19 +31,32 @@ class ScreeningRun(TimestampMixin, Base):
             "status IN ('queued', 'processing', 'completed', 'manual_review', 'failed', 'cancelled')",
             name="screening_run_status_allowed",
         ),
-        CheckConstraint("progress >= 0 AND progress <= 100", name="screening_run_progress_range"),
+        CheckConstraint(
+            "progress >= 0 AND progress <= 100", name="screening_run_progress_range"
+        ),
         CheckConstraint("attempt_count >= 0", name="screening_run_attempt_nonnegative"),
         CheckConstraint("max_attempts > 0", name="screening_run_max_attempts_positive"),
-        CheckConstraint("document_generation > 0", name="screening_run_generation_positive"),
-        CheckConstraint("index_version > 0", name="screening_run_index_version_positive"),
+        CheckConstraint(
+            "document_generation > 0", name="screening_run_generation_positive"
+        ),
+        CheckConstraint(
+            "index_version > 0", name="screening_run_index_version_positive"
+        ),
         CheckConstraint(
             "requirement_version_number > 0",
             name="screening_run_requirement_version_positive",
         ),
-        CheckConstraint("evidence_top_k > 0", name="screening_run_evidence_top_k_positive"),
+        CheckConstraint(
+            "evidence_top_k > 0", name="screening_run_evidence_top_k_positive"
+        ),
         CheckConstraint(
             "final_score IS NULL OR (final_score >= 0 AND final_score <= 100)",
             name="screening_run_final_score_range",
+        ),
+        CheckConstraint(
+            "competitiveness_score IS NULL OR "
+            "(competitiveness_score >= 0 AND competitiveness_score <= 100)",
+            name="screening_run_competitiveness_range",
         ),
         CheckConstraint(
             "confidence_score IS NULL OR (confidence_score >= 0 AND confidence_score <= 100)",
@@ -59,6 +72,24 @@ class ScreeningRun(TimestampMixin, Base):
             "('high', 'medium', 'low', 'manual_review_required')",
             name="screening_run_confidence_level_allowed",
         ),
+        CheckConstraint(
+            "eligibility_status IS NULL OR eligibility_status IN "
+            "('eligible', 'needs_review', 'not_eligible')",
+            name="screening_run_eligibility_status_allowed",
+        ),
+        CheckConstraint(
+            "must_have_met IS NULL OR must_have_met >= 0",
+            name="screening_run_must_have_met_nonnegative",
+        ),
+        CheckConstraint(
+            "must_have_total IS NULL OR must_have_total >= 0",
+            name="screening_run_must_have_total_nonnegative",
+        ),
+        CheckConstraint(
+            "must_have_met IS NULL OR must_have_total IS NULL OR "
+            "must_have_met <= must_have_total",
+            name="screening_run_must_have_count_valid",
+        ),
         Index(
             "ux_screening_runs_active_candidate",
             "vacancy_id",
@@ -72,8 +103,14 @@ class ScreeningRun(TimestampMixin, Base):
             "available_at",
             "lease_expires_at",
         ),
-        Index("ix_screening_runs_organization_vacancy", "organization_id", "vacancy_id"),
-        Index("ix_screening_runs_organization_candidate", "organization_id", "candidate_id"),
+        Index(
+            "ix_screening_runs_organization_vacancy", "organization_id", "vacancy_id"
+        ),
+        Index(
+            "ix_screening_runs_organization_candidate",
+            "organization_id",
+            "candidate_id",
+        ),
         Index(
             "ix_screening_runs_ranking",
             "organization_id",
@@ -127,11 +164,21 @@ class ScreeningRun(TimestampMixin, Base):
     index_version: Mapped[int] = mapped_column(Integer, nullable=False)
     requirement_version_number: Mapped[int] = mapped_column(Integer, nullable=False)
     evidence_top_k: Mapped[int] = mapped_column(Integer, nullable=False)
-    status: Mapped[str] = mapped_column(Text, nullable=False, default="queued", server_default="queued")
-    progress: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
-    attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
-    max_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=3, server_default="3")
-    available_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    status: Mapped[str] = mapped_column(
+        Text, nullable=False, default="queued", server_default="queued"
+    )
+    progress: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    attempt_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    max_attempts: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=3, server_default="3"
+    )
+    available_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
     locked_by: Mapped[str | None] = mapped_column(String(160))
     locked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -141,6 +188,28 @@ class ScreeningRun(TimestampMixin, Base):
     failure_code: Mapped[str | None] = mapped_column(String(120))
     failure_message: Mapped[str | None] = mapped_column(Text)
     final_score: Mapped[Decimal | None] = mapped_column(Numeric(5, 2))
+    competitiveness_score: Mapped[Decimal | None] = mapped_column(Numeric(5, 2))
+    eligibility_status: Mapped[str | None] = mapped_column(String(32))
+    must_have_met: Mapped[int | None] = mapped_column(Integer)
+    must_have_total: Mapped[int | None] = mapped_column(Integer)
+    critical_missing_json: Mapped[list[str]] = mapped_column(
+        JSONB,
+        nullable=False,
+        default=list,
+        server_default="[]",
+    )
+    unclear_requirements_json: Mapped[list[str]] = mapped_column(
+        JSONB,
+        nullable=False,
+        default=list,
+        server_default="[]",
+    )
+    strengths_json: Mapped[list[str]] = mapped_column(
+        JSONB,
+        nullable=False,
+        default=list,
+        server_default="[]",
+    )
     confidence_score: Mapped[Decimal | None] = mapped_column(Numeric(5, 2))
     confidence_level: Mapped[str | None] = mapped_column(String(64))
     recommendation: Mapped[str | None] = mapped_column(String(64))
@@ -156,6 +225,39 @@ class ScreeningRun(TimestampMixin, Base):
     embedding_model: Mapped[str] = mapped_column(String(200), nullable=False)
     evaluator_provider: Mapped[str] = mapped_column(String(120), nullable=False)
     evaluator_model: Mapped[str] = mapped_column(String(200), nullable=False)
+    orchestrator_version: Mapped[str | None] = mapped_column(String(120))
+    critic_version: Mapped[str | None] = mapped_column(String(120))
+    scoring_profile: Mapped[str | None] = mapped_column(String(80))
+    scoring_dimensions_json: Mapped[dict] = mapped_column(
+        JSONB,
+        nullable=False,
+        default=dict,
+        server_default="{}",
+    )
+    confidence_details_json: Mapped[dict] = mapped_column(
+        JSONB,
+        nullable=False,
+        default=dict,
+        server_default="{}",
+    )
+    evidence_critic_json: Mapped[dict] = mapped_column(
+        JSONB,
+        nullable=False,
+        default=dict,
+        server_default="{}",
+    )
+    recruiter_summary_json: Mapped[dict] = mapped_column(
+        JSONB,
+        nullable=False,
+        default=dict,
+        server_default="{}",
+    )
+    orchestration_details_json: Mapped[dict] = mapped_column(
+        JSONB,
+        nullable=False,
+        default=dict,
+        server_default="{}",
+    )
     created_by: Mapped[int | None] = mapped_column(
         BigInteger,
         ForeignKey("users.id", ondelete="SET NULL"),
@@ -180,8 +282,13 @@ class ScreeningCriterionResult(Base):
             "match_status IN ('matched', 'partial', 'not_found', 'contradictory', 'manual_review')",
             name="screening_criterion_status_allowed",
         ),
-        CheckConstraint("weight >= 0 AND weight <= 100", name="screening_criterion_weight_range"),
-        CheckConstraint("score >= 0 AND score <= maximum_score", name="screening_criterion_score_range"),
+        CheckConstraint(
+            "weight >= 0 AND weight <= 100", name="screening_criterion_weight_range"
+        ),
+        CheckConstraint(
+            "score >= 0 AND score <= maximum_score",
+            name="screening_criterion_score_range",
+        ),
         CheckConstraint(
             "maximum_score >= 0 AND maximum_score <= 100",
             name="screening_criterion_maximum_range",
@@ -206,7 +313,15 @@ class ScreeningCriterionResult(Base):
             "llm_score IS NULL OR (llm_score >= 0 AND llm_score <= 100)",
             name="screening_criterion_llm_range",
         ),
-        Index("ix_screening_criterion_organization_run", "organization_id", "screening_run_id"),
+        CheckConstraint(
+            "rubric_rating IS NULL OR (rubric_rating >= 0 AND rubric_rating <= 5)",
+            name="screening_criterion_rubric_rating_range",
+        ),
+        Index(
+            "ix_screening_criterion_organization_run",
+            "organization_id",
+            "screening_run_id",
+        ),
         Index("ix_screening_criterion_requirement", "vacancy_requirement_id"),
     )
 
@@ -238,7 +353,16 @@ class ScreeningCriterionResult(Base):
     rule_score: Mapped[Decimal | None] = mapped_column(Numeric(5, 2))
     semantic_score: Mapped[Decimal | None] = mapped_column(Numeric(5, 2))
     llm_score: Mapped[Decimal | None] = mapped_column(Numeric(5, 2))
+    rubric_rating: Mapped[int | None] = mapped_column(SmallInteger)
+    score_dimension: Mapped[str] = mapped_column(String(80), nullable=False)
+    configured_weight: Mapped[Decimal] = mapped_column(Numeric(6, 2), nullable=False)
     reason: Mapped[str] = mapped_column(Text, nullable=False)
+    missing_information_json: Mapped[list[str]] = mapped_column(
+        JSONB,
+        nullable=False,
+        default=list,
+        server_default="[]",
+    )
     evaluation_method: Mapped[str] = mapped_column(String(64), nullable=False)
     evaluation_details_json: Mapped[dict] = mapped_column(
         JSONB,
@@ -252,7 +376,9 @@ class ScreeningCriterionResult(Base):
         server_default=func.now(),
     )
 
-    screening_run: Mapped[ScreeningRun] = relationship(back_populates="criterion_results")
+    screening_run: Mapped[ScreeningRun] = relationship(
+        back_populates="criterion_results"
+    )
     evidence: Mapped[list["ScreeningEvidence"]] = relationship(
         back_populates="criterion_result",
         cascade="all, delete-orphan",
@@ -294,7 +420,11 @@ class ScreeningEvidence(Base):
             "reranker_score >= 0 AND reranker_score <= 1",
             name="screening_evidence_reranker_range",
         ),
-        Index("ix_screening_evidence_organization_result", "organization_id", "criterion_result_id"),
+        Index(
+            "ix_screening_evidence_organization_result",
+            "organization_id",
+            "criterion_result_id",
+        ),
         Index("ix_screening_evidence_document_chunk", "document_chunk_id"),
     )
 
@@ -316,6 +446,7 @@ class ScreeningEvidence(Base):
     source_page: Mapped[int] = mapped_column(Integer, nullable=False)
     end_page: Mapped[int | None] = mapped_column(Integer)
     section: Mapped[str] = mapped_column(String(120), nullable=False)
+    evidence_type: Mapped[str] = mapped_column(String(120), nullable=False)
     quoted_text: Mapped[str | None] = mapped_column(Text)
     matched_by_json: Mapped[list[str]] = mapped_column(
         JSONB,
@@ -329,7 +460,9 @@ class ScreeningEvidence(Base):
     reranker_score: Mapped[Decimal] = mapped_column(Numeric(7, 6), nullable=False)
     evidence_strength: Mapped[int] = mapped_column(SmallInteger, nullable=False)
     rank: Mapped[int] = mapped_column(Integer, nullable=False)
-    llm_selected: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
+    llm_selected: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
     redacted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
@@ -337,4 +470,6 @@ class ScreeningEvidence(Base):
         server_default=func.now(),
     )
 
-    criterion_result: Mapped[ScreeningCriterionResult] = relationship(back_populates="evidence")
+    criterion_result: Mapped[ScreeningCriterionResult] = relationship(
+        back_populates="evidence"
+    )

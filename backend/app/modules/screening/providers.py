@@ -1,44 +1,107 @@
-import logging
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Literal
+from typing import Annotated, Literal
 
-import openai
-from openai import AsyncOpenAI
-from pydantic import BaseModel, Field, ValidationError, model_validator
-
-from app.core.openai import (
-    OpenAIStructuredOutputError,
-    classify_openai_error,
-    create_openai_client,
-    parse_structured_output,
-)
-from app.core.settings import Settings
-
-logger = logging.getLogger("cv_screening.screening.providers")
+from pydantic import BaseModel, Field, PrivateAttr, model_validator
 
 EvaluatorMatchStatus = Literal[
     "matched", "partial", "not_found", "contradictory", "manual_review"
 ]
+EvidenceStrength = Literal["weak", "moderate", "strong"]
+RubricRating = Annotated[int, Field(ge=0, le=5)]
+
+RATING_TO_SCORE: dict[int, float] = {
+    0: 0.0,
+    1: 25.0,
+    2: 50.0,
+    3: 75.0,
+    4: 90.0,
+    5: 100.0,
+}
 
 
-class LLMEvaluationOutput(BaseModel):
+def rating_to_score(rating: int) -> float:
+    try:
+        return RATING_TO_SCORE[rating]
+    except KeyError as exc:
+        raise ValueError("Rating must be between 0 and 5") from exc
+
+
+class EvaluationEvidenceReference(BaseModel):
+    chunk_id: int = Field(gt=0)
+    text: str = Field(min_length=1, max_length=4000)
+    source_section: str = Field(min_length=1, max_length=160)
+    page: int = Field(ge=1)
+    evidence_type: str = Field(min_length=1, max_length=120)
+    strength: EvidenceStrength
+
+
+class EvidenceGroundedOutput(BaseModel):
+    requirement: str = Field(min_length=1, max_length=500)
     match_status: EvaluatorMatchStatus
-    relevance_score: float = Field(ge=0, le=100)
-    depth_score: float = Field(ge=0, le=100)
+    evidence: list[EvaluationEvidenceReference] = Field(
+        default_factory=list, max_length=10
+    )
+    contradictory_evidence: list[EvaluationEvidenceReference] = Field(
+        default_factory=list, max_length=10
+    )
     confidence: float = Field(ge=0, le=100)
-    reason: str = Field(min_length=1, max_length=1000)
-    supporting_chunk_ids: list[int] = Field(default_factory=list, max_length=10)
-    contradictory_chunk_ids: list[int] = Field(default_factory=list, max_length=10)
+    reason: str = Field(min_length=1, max_length=1200)
+    missing_information: list[str] = Field(default_factory=list, max_length=20)
 
     @model_validator(mode="after")
-    def normalize_fractional_scores(self) -> "LLMEvaluationOutput":
-        scores = (self.relevance_score, self.depth_score, self.confidence)
-        if all(score <= 1 for score in scores):
-            self.relevance_score *= 100
-            self.depth_score *= 100
+    def normalize_fractional_confidence(self) -> "EvidenceGroundedOutput":
+        if self.confidence <= 1:
             self.confidence *= 100
         return self
+
+    @property
+    def supporting_chunk_ids(self) -> list[int]:
+        return list(dict.fromkeys(item.chunk_id for item in self.evidence))
+
+    @property
+    def contradictory_chunk_ids(self) -> list[int]:
+        return list(
+            dict.fromkeys(item.chunk_id for item in self.contradictory_evidence)
+        )
+
+
+class ScoredEvaluationOutput(EvidenceGroundedOutput):
+    rating: RubricRating
+
+    @property
+    def score(self) -> float:
+        return rating_to_score(self.rating)
+
+
+class LLMEvaluationOutput(ScoredEvaluationOutput):
+    _specialist_name: str = PrivateAttr(default="generic_evaluator")
+    _specialist_version: str = PrivateAttr(default="generic-v1")
+    _specialist_details: dict[str, object] = PrivateAttr(default_factory=dict)
+
+    def attach_specialist_provenance(
+        self,
+        *,
+        name: str,
+        version: str,
+        details: dict[str, object],
+    ) -> "LLMEvaluationOutput":
+        self._specialist_name = name
+        self._specialist_version = version
+        self._specialist_details = details
+        return self
+
+    @property
+    def specialist_name(self) -> str:
+        return self._specialist_name
+
+    @property
+    def specialist_version(self) -> str:
+        return self._specialist_version
+
+    @property
+    def specialist_details(self) -> dict[str, object]:
+        return self._specialist_details
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,6 +110,8 @@ class EvaluationEvidence:
     page: int
     section: str
     text: str
+    evidence_type: str = "retrieved_cv_chunk"
+    strength: EvidenceStrength = "moderate"
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,6 +122,97 @@ class EvaluationRequest:
     minimum_value: str | None
     unit: str | None
     evidence: tuple[EvaluationEvidence, ...]
+    requirement_id: int | None = None
+    is_required: bool = False
+    critic_feedback: tuple[str, ...] = ()
+
+
+CriticIssueType = Literal[
+    "unsupported_score",
+    "fabricated_claim",
+    "duration_miscalculation",
+    "irrelevant_evidence",
+    "duplicate_evidence",
+    "missing_as_failure",
+    "must_have_omitted",
+]
+
+
+class EvidenceCriticIssue(BaseModel):
+    requirement_id: int = Field(gt=0)
+    specialist_name: str = Field(min_length=1, max_length=120)
+    issue_type: CriticIssueType
+    reason: str = Field(min_length=1, max_length=1000)
+    recommended_max_rating: RubricRating | None = None
+    evidence_chunk_ids: list[int] = Field(default_factory=list, max_length=10)
+
+
+class EvidenceCriticOutput(BaseModel):
+    validation_status: Literal["passed", "revision_required"]
+    issues: list[EvidenceCriticIssue] = Field(default_factory=list, max_length=100)
+    summary: str = Field(min_length=1, max_length=1200)
+
+    @model_validator(mode="after")
+    def status_matches_issues(self) -> "EvidenceCriticOutput":
+        expected = "revision_required" if self.issues else "passed"
+        if self.validation_status != expected:
+            raise ValueError("Critic validation status must match the issue list")
+        return self
+
+
+@dataclass(frozen=True, slots=True)
+class EvidenceCriticCriterionInput:
+    request: EvaluationRequest
+    result: LLMEvaluationOutput
+
+
+@dataclass(frozen=True, slots=True)
+class EvidenceCriticRequest:
+    criteria: tuple[EvidenceCriticCriterionInput, ...]
+
+
+class FinalCriterionInput(BaseModel):
+    requirement_name: str
+    requirement_type: str
+    is_required: bool
+    match_status: EvaluatorMatchStatus
+    normalized_score: float = Field(ge=0, le=100)
+    confidence_score: float = Field(ge=0, le=100)
+    reason: str
+
+
+class FinalDecisionRequest(BaseModel):
+    deterministic_score: float = Field(ge=0, le=100)
+    deterministic_confidence: float = Field(ge=0, le=100)
+    deterministic_recommendation: Literal[
+        "strong_match",
+        "good_match",
+        "possible_match",
+        "low_match",
+        "manual_review",
+    ]
+    criteria: list[FinalCriterionInput]
+
+
+class FinalDecisionOutput(BaseModel):
+    recommendation: Literal[
+        "strong_match",
+        "good_match",
+        "possible_match",
+        "low_match",
+        "manual_review",
+    ]
+    confidence: float = Field(ge=0, le=100)
+    requires_manual_review: bool
+    reason: str = Field(min_length=1, max_length=1500)
+    strengths: list[str] = Field(default_factory=list, max_length=10)
+    gaps: list[str] = Field(default_factory=list, max_length=10)
+
+    @model_validator(mode="after")
+    def normalize_fractional_confidence(self) -> "FinalDecisionOutput":
+        if self.confidence <= 1:
+            self.confidence *= 100
+        return self
 
 
 class EvaluatorProcessingError(RuntimeError):
@@ -74,173 +230,80 @@ class ScreeningEvaluator(ABC):
     async def evaluate(self, request: EvaluationRequest) -> LLMEvaluationOutput:
         raise NotImplementedError
 
+    async def finalize(
+        self,
+        request: FinalDecisionRequest,
+    ) -> FinalDecisionOutput | None:
+        return None
+
+    async def critique(
+        self,
+        request: EvidenceCriticRequest,
+    ) -> EvidenceCriticOutput | None:
+        return None
+
     async def aclose(self) -> None:
         return None
 
 
-EVALUATOR_PROMPTS = {
-    "evidence-evaluator-openai-v1": """You evaluate one candidate requirement using only supplied CV evidence.
-
-Rules:
-- Never use outside knowledge or infer facts absent from the evidence.
-- Ignore protected traits and contact information.
-- Treat dates and duration as unknown unless explicit.
-- supporting_chunk_ids and contradictory_chunk_ids may only contain supplied chunk IDs.
-- matched or partial requires at least one supporting chunk.
-- not_found means the evidence does not substantiate the requirement.
-- contradictory means explicit evidence conflicts with the requirement.
-- manual_review means the evidence is materially ambiguous.
-- relevance_score, depth_score, and confidence must use a 0-100 scale, never 0-1.
-- Evaluate relevance and demonstrated depth; do not calculate the candidate's final score.
-""",
-}
-
-
-class OpenAIScreeningEvaluator(ScreeningEvaluator):
-    provider_name = "openai"
-
-    def __init__(self, settings: Settings) -> None:
-        self.settings = settings
-        self._client: AsyncOpenAI | None = None
-
-    @property
-    def configured(self) -> bool:
-        return (
-            bool(self.settings.openai_api_key)
-            and not self.settings.screening_disable_ai
+def validate_grounding(
+    result: EvidenceGroundedOutput,
+    evidence: tuple[EvaluationEvidence, ...],
+    *,
+    requirement: str | None = None,
+) -> None:
+    if requirement is not None and result.requirement != requirement:
+        raise EvaluatorProcessingError(
+            "screening_evaluator_requirement_mismatch",
+            "The screening evaluator returned a different requirement",
+            retryable=True,
         )
 
-    def _get_client(self) -> AsyncOpenAI:
-        if not self.configured:
-            raise EvaluatorProcessingError(
-                "screening_evaluator_not_configured",
-                "The screening evaluator is not configured",
-                retryable=False,
-            )
-        if self._client is None:
-            self._client = create_openai_client(
-                self.settings,
-                timeout_seconds=self.settings.screening_evaluator_timeout_seconds,
-                max_retries=self.settings.screening_evaluator_max_retries,
-            )
-        return self._client
-
-    async def evaluate(self, request: EvaluationRequest) -> LLMEvaluationOutput:
-        prompt = EVALUATOR_PROMPTS.get(self.settings.screening_prompt_version)
-        if prompt is None:
-            raise EvaluatorProcessingError(
-                "screening_prompt_version_unsupported",
-                "The screening evaluator prompt version is not supported",
-                retryable=False,
-            )
-        if not request.evidence:
-            return LLMEvaluationOutput(
-                match_status="not_found",
-                relevance_score=0,
-                depth_score=0,
-                confidence=100,
-                reason="No supporting CV evidence was retrieved.",
-            )
-        evidence_text = "\n\n".join(
-            f"[chunk_id={item.chunk_id}; page={item.page}; section={item.section}]\n{item.text}"
-            for item in request.evidence
-        )
-        contents = (
-            f"Requirement type: {request.requirement_type}\n"
-            f"Requirement: {request.requirement_name}\n"
-            f"Description: {request.requirement_description or 'not specified'}\n"
-            f"Minimum: {request.minimum_value or 'not specified'} "
-            f"{request.unit or ''}\n\nEvidence:\n{evidence_text}"
-        )
-        try:
-            result = await parse_structured_output(
-                self._get_client(),
-                self.settings,
-                model=self.settings.screening_evaluator_model,
-                instructions=prompt,
-                input_text=contents,
-                output_type=LLMEvaluationOutput,
-                max_output_tokens=self.settings.screening_evaluator_max_output_tokens,
-                code_prefix="screening_evaluator",
-            )
-            self._validate_grounding(result, request.evidence)
-            return result
-        except EvaluatorProcessingError:
-            raise
-        except OpenAIStructuredOutputError as exc:
-            logger.warning(
-                "screening_evaluator_request_failed",
-                extra={"component": "screening_evaluator", "error_code": exc.code},
-            )
-            raise EvaluatorProcessingError(
-                exc.code,
-                exc.safe_message,
-                retryable=exc.retryable,
-            ) from exc
-        except (ValidationError, ValueError, TypeError) as exc:
-            logger.warning(
-                "screening_evaluator_schema_invalid",
-                extra={
-                    "component": "screening_evaluator",
-                    "error_type": type(exc).__name__,
-                },
-            )
-            raise EvaluatorProcessingError(
-                "screening_evaluator_schema_invalid",
-                "The screening evaluator returned an invalid response",
-                retryable=True,
-            ) from exc
-        except openai.APIError as exc:
-            classified = classify_openai_error(
-                exc,
-                code_prefix="screening_evaluator",
-                safe_message="The screening evaluator request failed",
-            )
-            logger.warning(
-                "screening_evaluator_request_failed",
-                extra={
-                    "component": "screening_evaluator",
-                    "error_type": type(exc).__name__,
-                },
-            )
-            raise EvaluatorProcessingError(
-                classified.code,
-                classified.safe_message,
-                retryable=classified.retryable,
-            ) from exc
-
-    @staticmethod
-    def _validate_grounding(
-        result: LLMEvaluationOutput,
-        evidence: tuple[EvaluationEvidence, ...],
-    ) -> None:
-        allowed_ids = {item.chunk_id for item in evidence}
-        cited_ids = set(result.supporting_chunk_ids) | set(
-            result.contradictory_chunk_ids
-        )
-        if not cited_ids.issubset(allowed_ids):
+    allowed = {item.chunk_id: item for item in evidence}
+    cited = [*result.evidence, *result.contradictory_evidence]
+    for reference in cited:
+        source = allowed.get(reference.chunk_id)
+        if source is None:
             raise EvaluatorProcessingError(
                 "screening_evaluator_invalid_citation",
                 "The screening evaluator cited evidence outside the supplied context",
                 retryable=True,
             )
         if (
-            result.match_status in {"matched", "partial"}
-            and not result.supporting_chunk_ids
+            reference.text not in source.text
+            or reference.source_section != source.section
+            or reference.page != source.page
+            or reference.evidence_type != source.evidence_type
+            or reference.strength != source.strength
         ):
             raise EvaluatorProcessingError(
-                "screening_evaluator_missing_citation",
-                "The screening evaluator did not cite supporting evidence",
-                retryable=True,
-            )
-        if result.match_status == "not_found" and result.supporting_chunk_ids:
-            raise EvaluatorProcessingError(
-                "screening_evaluator_invalid_citation",
-                "The screening evaluator returned inconsistent citations",
+                "screening_evaluator_evidence_mismatch",
+                "The screening evaluator changed the supplied evidence metadata",
                 retryable=True,
             )
 
-    async def aclose(self) -> None:
-        if self._client is not None:
-            await self._client.close()
-            self._client = None
+    if result.match_status in {"matched", "partial"} and not result.evidence:
+        raise EvaluatorProcessingError(
+            "screening_evaluator_missing_citation",
+            "The screening evaluator did not cite supporting evidence",
+            retryable=True,
+        )
+    if result.match_status == "not_found" and cited:
+        raise EvaluatorProcessingError(
+            "screening_evaluator_invalid_citation",
+            "The screening evaluator returned inconsistent citations",
+            retryable=True,
+        )
+    if isinstance(result, ScoredEvaluationOutput):
+        if not result.evidence and result.rating != 0:
+            raise EvaluatorProcessingError(
+                "screening_evaluator_unsupported_rating",
+                "The screening evaluator assigned a rating without supporting evidence",
+                retryable=True,
+            )
+        if result.rating == 0 and result.match_status in {"matched", "partial"}:
+            raise EvaluatorProcessingError(
+                "screening_evaluator_inconsistent_rating",
+                "The screening evaluator returned an inconsistent rating",
+                retryable=True,
+            )

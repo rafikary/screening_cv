@@ -46,11 +46,11 @@ def test_settings_migrate_legacy_generative_overrides() -> None:
         screening_prompt_version="evidence-evaluator-v1",
     )
 
-    assert settings.candidate_profile_model == "gpt-5.6-terra"
-    assert settings.candidate_profile_prompt_version == "candidate-profile-openai-v1"
-    assert settings.screening_evaluator_provider == "openai"
-    assert settings.screening_evaluator_model == "gpt-5.6-terra"
-    assert settings.screening_prompt_version == "evidence-evaluator-openai-v1"
+    assert settings.candidate_profile_model == "deepseek-v4-flash"
+    assert settings.candidate_profile_prompt_version == "candidate-profile-openai-v3"
+    assert settings.screening_evaluator_provider == "agno"
+    assert settings.screening_evaluator_model == "deepseek-v4-flash"
+    assert settings.screening_prompt_version == "agno-screening-agents-v5"
 
 
 @pytest.mark.asyncio
